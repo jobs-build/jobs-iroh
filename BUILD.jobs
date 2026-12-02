@@ -20,8 +20,8 @@
 
 GOPLUGIN = fetcher(
     name   = "goplugin",
-    url    = "https://github.com/jobs-build/plugin-go/archive/1c640d5dde0fd14b027f6c390f76072621c52b53.tar.gz",
-    sha256 = "54ada21665ee346d811c09288899df96e0957b69ce51e26e0d3a20aeba441f43",
+    url    = "https://github.com/jobs-build/plugin-go/archive/5c93a009f70111932d6be96e2a07dab1d5b12789.tar.gz",
+    sha256 = "f2cc6f85f7b6e604c6b5ee0ffd33896cea1715b3aa55b56d36c4ac43d142e266",
 )
 
 GO_VERSION = "1.26.6"
