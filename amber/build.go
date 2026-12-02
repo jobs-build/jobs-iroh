@@ -32,7 +32,41 @@ func itemChunker() chunkers.ItemChunker { return chunkers.NewItemChunker(7) }
 
 // BuildFile chunks data into blobs (emitting each), builds the file index, and
 // returns the file's root key.
+//
+// Data of at most the chunker's minimum size (32 KiB) is keyed as its one
+// blob without running a chunker: the chunker never cuts inside its minimum
+// size, so such data is exactly one chunk — and no data at all is, as it
+// always was, one empty blob. The key is the same at every length
+// (TestBuildFileSmallKey holds that against the chunker); the shortcut is
+// speed only — a chunker allocates its 2 MiB read buffer on every call, and
+// FileKey of every definition pays it. On this path the emitted blob's Bytes
+// alias data (the chunker hands out copies): data must stay unmodified
+// while emit's consumer holds the object.
 func BuildFile(data []byte, emit fstree.Emit) (key.Key, error) {
+	if len(data) > defByteOpts.MinSize {
+		return buildFileChunked(data, emit)
+	}
+	if data == nil {
+		data = []byte{} // the empty blob's Bytes were never nil; keep it so
+	}
+	ib := fstree.NewFileIndexBuilder(itemChunker())
+	obj, err := fstree.EncodeBlob(data)
+	if err != nil {
+		return key.Key{}, err
+	}
+	if err := emit(obj); err != nil {
+		return key.Key{}, err
+	}
+	if err := ib.AddChild(emit, obj.Key, nil); err != nil {
+		return key.Key{}, err
+	}
+	return ib.Finish(emit)
+}
+
+// buildFileChunked is BuildFile through the byte chunker, at any length: the
+// path for data above the chunker's minimum size, and the reference the
+// small-data shortcut is tested against.
+func buildFileChunked(data []byte, emit fstree.Emit) (key.Key, error) {
 	ib := fstree.NewFileIndexBuilder(itemChunker())
 	saw := false
 	err := chunkers.SplitBytes(bytes.NewReader(data), defByteOpts, func(chunk []byte) error {
@@ -71,7 +105,8 @@ func FileKey(data []byte) (key.Key, error) {
 
 // BuildDir walks dir and emits every CAS object (children before parents),
 // returning the directory's root key. Supports regular files, directories, and
-// symlinks (the cases an import's /output tree contains).
+// symlinks (the cases an import's /output tree contains). Every entry keeps
+// its metadata (mode, uid, gid, mtime) verbatim.
 func BuildDir(dir string, emit fstree.Emit) (key.Key, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -93,22 +128,55 @@ func BuildDir(dir string, emit fstree.Emit) (key.Key, error) {
 	return db.Finish(emit)
 }
 
-// BuildSourceDir is like BuildDir but honors .amberignore files (gitignore
-// semantics: per-directory patterns compose down the tree, with negation, **
-// globs, dir-only and anchored forms). Entries matched by a pattern are skipped,
-// and the .amberignore control files themselves are never stored — they drive
-// ingestion but are not content. Use this for ingesting *source* trees (the
-// local --source build and fetcher-import output); build outputs are
-// machine-generated and must be stored verbatim via BuildDir.
+// BuildSourceDir builds a *source* tree — a checkout the client builds from
+// (the local --source build, the tree a remote-build pushes). It differs
+// from BuildDir in two ways:
+//
+//   - it honors .amberignore files (gitignore semantics: per-directory
+//     patterns compose down the tree, with negation, ** globs, dir-only and
+//     anchored forms). Entries matched by a pattern are skipped, the
+//     .amberignore control files themselves are never stored — they drive
+//     ingestion but are not content — and .git is excluded at every level;
+//
+//   - a source tree is KEYED BY WHAT IT HOLDS: every entry is stored with
+//     uid and gid 0 and mtime CoverEpochNano, its mode kept. A checkout's
+//     owners and times are accidents of the machine and the moment — keeping
+//     them gave two checkouts of one commit another tree key, so another
+//     definition, K and F: they shared no build, and every submit pushed
+//     new directory objects. (KP and KT never saw the difference: PruneTree
+//     normalizes the same way.) Every peer of the client protocol has to
+//     normalize identically, or it computes other keys for the same source.
+//
+// A fetcher's output is NOT a source tree in this sense — see
+// BuildFetchedDir. Build outputs are machine-generated and stored verbatim
+// via BuildDir.
 func BuildSourceDir(dir string, emit fstree.Emit) (key.Key, error) {
 	m, err := amberignore.Root(dir)
 	if err != nil {
 		return key.Key{}, err
 	}
-	return buildDirFiltered(dir, m, emit)
+	return buildDirFiltered(dir, m, emit, true)
 }
 
-func buildDirFiltered(dir string, m *amberignore.Matcher, emit fstree.Emit) (key.Key, error) {
+// BuildFetchedDir builds a fetcher's output tree: filtered exactly like
+// BuildSourceDir (.amberignore honored and dropped, .git excluded at every
+// level), but every entry keeps its metadata (mode, uid, gid, mtime)
+// verbatim — what a fetcher wrote is what an import stores. This is the
+// source ingest of jobs-iroh up to 0.36, kept for imports so that the
+// content-keying of source trees does not silently change what a runner
+// stores for an import.
+func BuildFetchedDir(dir string, emit fstree.Emit) (key.Key, error) {
+	m, err := amberignore.Root(dir)
+	if err != nil {
+		return key.Key{}, err
+	}
+	return buildDirFiltered(dir, m, emit, false)
+}
+
+// buildDirFiltered is the .amberignore-filtered walk under BuildSourceDir
+// (normalize: uid/gid 0 and mtime CoverEpochNano on every entry) and
+// BuildFetchedDir (metadata verbatim).
+func buildDirFiltered(dir string, m *amberignore.Matcher, emit fstree.Emit, normalize bool) (key.Key, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return key.Key{}, err
@@ -132,7 +200,8 @@ func buildDirFiltered(dir string, m *amberignore.Matcher, emit fstree.Emit) (key
 		// unconditionally at every level. Without this, repo-root contexts
 		// would push packfiles (and config, which can carry credentials) into
 		// the CAS and every plugin sandbox, and F would churn on every git
-		// command (amber hashes mtimes; git status rewrites .git/index).
+		// command (git status rewrites .git/index: its content changes
+		// without the source changing).
 		if name == ".git" {
 			continue
 		}
@@ -145,10 +214,13 @@ func buildDirFiltered(dir string, m *amberignore.Matcher, emit fstree.Emit) (key
 			if err != nil {
 				return key.Key{}, err
 			}
-			return buildDirFiltered(subFull, child, emit)
+			return buildDirFiltered(subFull, child, emit, normalize)
 		})
 		if err != nil {
 			return key.Key{}, err
+		}
+		if normalize {
+			e.UID, e.GID, e.Mtime = 0, 0, CoverEpochNano
 		}
 		if err := db.AddEntry(emit, e); err != nil {
 			return key.Key{}, err

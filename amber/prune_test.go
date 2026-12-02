@@ -71,12 +71,18 @@ func TestPruneTreeCoversExactlyTheClosure(t *testing.T) {
 
 // TestPruneTreeMtimeImmune is the load-bearing normalization test
 // (sibling-sources design §6.1): re-ingesting byte-identical content with
-// fresh mtimes yields a DIFFERENT source tree key (amber hashes mtime) but
-// the SAME pruned tree key — KP is a pure content+mode function.
+// fresh mtimes yields a DIFFERENT tree key (amber hashes mtime) but the SAME
+// pruned tree key — KP is a pure content+mode function. The times arrive
+// through a verbatim IngestDir: a SOURCE ingest (IngestSourceDir) normalizes
+// them away itself since 0.37, which would leave PruneTree nothing to prove.
 func TestPruneTreeMtimeImmune(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
-	src, root1 := pruneFixture(t, s)
+	src, _ := pruneFixture(t, s)
+	root1, err := s.IngestDir(ctx, src)
+	if err != nil {
+		t.Fatalf("IngestDir: %v", err)
+	}
 
 	covered1, err := s.PruneTree(ctx, root1, []string{"services/api", "lib/common"})
 	if err != nil {
@@ -94,7 +100,7 @@ func TestPruneTreeMtimeImmune(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chtimes walk: %v", err)
 	}
-	root2, err := s.IngestSourceDir(ctx, src)
+	root2, err := s.IngestDir(ctx, src)
 	if err != nil {
 		t.Fatalf("re-ingest: %v", err)
 	}
@@ -108,6 +114,20 @@ func TestPruneTreeMtimeImmune(t *testing.T) {
 	}
 	if covered1 != covered2 {
 		t.Errorf("pruned keys differ across an mtime-only touch: %s vs %s", covered1, covered2)
+	}
+
+	// A source ingest of the same tree prunes to the same key: it differs
+	// from the verbatim ingest only in what PruneTree normalizes anyway.
+	rootS, err := s.IngestSourceDir(ctx, src)
+	if err != nil {
+		t.Fatalf("source ingest: %v", err)
+	}
+	coveredS, err := s.PruneTree(ctx, rootS, []string{"services/api", "lib/common"})
+	if err != nil {
+		t.Fatalf("PruneTree of the source ingest: %v", err)
+	}
+	if coveredS != covered1 {
+		t.Errorf("pruned key of a source ingest %s differs from a verbatim ingest's %s", coveredS, covered1)
 	}
 
 	// And a real content change inside the cover DOES re-key.

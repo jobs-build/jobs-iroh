@@ -251,9 +251,11 @@ func RunImport(ctx context.Context, st *amber.Store, rw RefWriter, ex Executor, 
 		return Outcome{Failed: true, Class: "hard", ExitCode: res.ExitCode, Phase: "fetching", Stderr: res.StderrTail}
 	}
 
-	// 5. ingest the output tree (honoring any .amberignore the fetcher emitted)
+	// 5. ingest the output tree (honoring any .amberignore the fetcher
+	// emitted). A FETCHED tree keeps its metadata verbatim — only a source
+	// checkout is keyed by content alone (amber.BuildSourceDir).
 	ev.Phase("ingesting")
-	r, ing, err := st.IngestSourceDirStats(ctx, outDir)
+	r, ing, err := st.IngestFetchedDirStats(ctx, outDir)
 	if err != nil {
 		return retryable("ingesting", err)
 	}
