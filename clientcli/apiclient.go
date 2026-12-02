@@ -8,18 +8,20 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/tmc/go-iroh/iroh"
+	irohkey "github.com/tmc/go-iroh/key"
 
 	"github.com/jobs-build/jobs-iroh/amberclient"
 	"github.com/jobs-build/jobs-iroh/api"
+	"github.com/jobs-build/jobs-iroh/introduction"
 )
 
 // The client-facing server ALPNs (frozen contract — serve/ mounts these).
 // Local constants, like runnerd's, so the CLI binary does not import the
 // server composition (embedded NATS et al.) just for the names.
 const (
-	alpnBuild      = "jobs-build/1.0"
-	alpnAdmin      = "jobs-admin/1.0"
-	alpnAmberAdmin = "jobs-amber-admin/1.0"
+	alpnBuild      = "jobs-build/2.0"
+	alpnAdmin      = "jobs-admin/2.0"
+	alpnAmberAdmin = "jobs-amber-admin/2.0"
 )
 
 // apiConn is one framed-API connection (build or admin ALPN) on its own
@@ -28,20 +30,26 @@ const (
 type apiConn struct {
 	conn *iroh.Conn
 	ep   *iroh.Endpoint
+	// gateway: the introduction reached a gateway, not a jobs-server. A
+	// gateway serves submit, watch, logs and cancel; the commands that
+	// need more say so and send nothing (dialServerOnly).
+	gateway bool
 }
 
 // dialAPI connects to the server's build or admin ALPN: direct addresses
-// when given, discovery otherwise (amberclient's dial plumbing).
-func dialAPI(ctx context.Context, server string, addrs []string, alpn string) (*apiConn, error) {
-	conn, ep, err := amberclient.DialConn(ctx, amberclient.Options{
+// when given, discovery otherwise (amberclient's dial plumbing), introduced
+// with the client's kept key before anything is asked.
+func dialAPI(ctx context.Context, server string, addrs []string, alpn string, key irohkey.SecretKey) (*apiConn, error) {
+	conn, ep, kind, err := amberclient.DialConnKind(ctx, amberclient.Options{
 		EndpointID: server,
 		Addrs:      addrs,
 		ALPN:       alpn,
+		Key:        key,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &apiConn{conn: conn, ep: ep}, nil
+	return &apiConn{conn: conn, ep: ep, gateway: kind == introduction.Gateway}, nil
 }
 
 // Close tears down the connection and its endpoint.

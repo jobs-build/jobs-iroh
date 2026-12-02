@@ -58,8 +58,9 @@ func adminRefsAll(t *testing.T, ctx context.Context, srv *serve.Server, prefix s
 	conn, ep, err := amberclient.DialConn(ctx, amberclient.Options{
 		EndpointID: srv.Endpoint.ID().String(),
 		Addrs:      []string{srv.Endpoint.LocalAddr().String()},
-		ALPN:       "jobs-admin/1.0",
+		ALPN:       "jobs-admin/2.0",
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
+		Key:        testKey(t),
 	})
 	if err != nil {
 		t.Fatalf("dial admin: %v", err)

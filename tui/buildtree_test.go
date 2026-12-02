@@ -10,7 +10,7 @@ import (
 )
 
 // tn builds a syntactically valid node name for tests: kind_<64-hex>.
-func tn(kind string, i int) string { return fmt.Sprintf("%s_%064x", kind, i) }
+func tn(kind string, i int) string { return fmt.Sprintf("%s_%060x0000", kind, i) }
 
 // chainSnap builds the canonical single-build closure: buildvalue 1 with a
 // full stage chain (buildfrom 1, pluginresolve 2, pin 2, buildrun 3) and a

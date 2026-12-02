@@ -13,11 +13,13 @@ import (
 )
 
 // serverFlags are the connection flags shared by every remote observation
-// command.
+// command: where the server is, and the data directory whose client.key
+// introduces this client to it (no store is opened, no lock taken).
 func serverFlags() []cli.Flag {
 	return []cli.Flag{
 		&cli.StringFlag{Name: "server", Required: true, EnvVars: []string{"JOBS_SERVER"}, Usage: "endpoint ID of the jobs-server"},
 		&cli.StringSliceFlag{Name: "addr", EnvVars: []string{"JOBS_SERVER_ADDR"}, Usage: "direct server address host:port (repeatable; skips discovery and relays)"},
+		dataDirKeyFlag(),
 	}
 }
 
@@ -35,7 +37,7 @@ func watchCmd() *cli.Command {
 		Action: func(c *cli.Context) error {
 			ctx, stop := signalCtx(c.Context)
 			defer stop()
-			bc, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnBuild)
+			bc, err := dialCmd(ctx, c, alpnBuild)
 			if err != nil {
 				return err
 			}
@@ -52,7 +54,7 @@ func watchCmd() *cli.Command {
 					if terr != nil {
 						return terr
 					}
-					return finishWatchTUI(c, out, reqID)
+					return finishWatchTUI(c, out, reqID, bc.gateway)
 				}
 			}
 			var tracker *logTracker
@@ -68,8 +70,7 @@ func watchCmd() *cli.Command {
 				// Same failure UX as remote-build: the failing nodes'
 				// stored log tails, then the one-line summary.
 				printFailureLogs(ctx, bc, final, errWriter(c), tracker.streamedNodes())
-				fmt.Fprintf(errWriter(c), "full failure report (all attempts, durable): jobs-client diagnose --server %s --request %s\n",
-					c.String("server"), c.String("request-id"))
+				diagnoseHint(errWriter(c), bc.gateway, c.String("server"), c.String("request-id"))
 				if s := failureSummary(final); s != "" {
 					return cli.Exit("request failed: "+s, 1)
 				}
@@ -82,9 +83,19 @@ func watchCmd() *cli.Command {
 	}
 }
 
+// diagnoseHint points at the durable failure report after a failed request
+// — at a jobs-server. A gateway does not serve diagnose, so there the hint
+// would send the person into "not served by a gateway".
+func diagnoseHint(w io.Writer, gateway bool, server, requestID string) {
+	if gateway {
+		return
+	}
+	fmt.Fprintf(w, "full failure report (all attempts, durable): jobs-client diagnose --server %s --request %s\n", server, requestID)
+}
+
 // finishWatchTUI maps a build-view outcome onto watch's exit contract
 // (like remote-build's finishTUI, minus the pull-home).
-func finishWatchTUI(c *cli.Context, out tui.BuildOutcome, requestID string) error {
+func finishWatchTUI(c *cli.Context, out tui.BuildOutcome, requestID string, gateway bool) error {
 	ew := errWriter(c)
 	switch {
 	case out.Detached:
@@ -93,7 +104,7 @@ func finishWatchTUI(c *cli.Context, out tui.BuildOutcome, requestID string) erro
 	case out.HaveFinal && out.Final.Phase == "done":
 		return nil
 	case out.HaveFinal && out.Final.Phase == "failed":
-		fmt.Fprintf(ew, "full failure report (all attempts, durable): jobs-client diagnose --server %s --request %s\n", c.String("server"), requestID)
+		diagnoseHint(ew, gateway, c.String("server"), requestID)
 		if s := failureSummary(out.Final); s != "" {
 			return cli.Exit("request failed: "+s, 1)
 		}
@@ -124,10 +135,11 @@ func adminCmd() *cli.Command {
 }
 
 // adminCall dials the admin ALPN and performs one request/reply exchange.
+// A gateway serves none of the admin commands: the command says so.
 func adminCall(c *cli.Context, t string, body any, wantType string, reply any) error {
 	ctx, stop := signalCtx(c.Context)
 	defer stop()
-	ac, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnAdmin)
+	ac, err := dialServerOnly(ctx, c, "admin "+c.Command.Name)
 	if err != nil {
 		return err
 	}
@@ -253,7 +265,7 @@ func adminRefsCmd() *cli.Command {
 			// lists without one giant frame (issue #22).
 			ctx, stop := signalCtx(c.Context)
 			defer stop()
-			ac, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnAdmin)
+			ac, err := dialServerOnly(ctx, c, "admin refs")
 			if err != nil {
 				return err
 			}

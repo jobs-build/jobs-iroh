@@ -51,11 +51,18 @@ import (
 	"github.com/jobs-build/jobs-iroh/wire"
 )
 
-// The runner-facing server ALPNs (frozen contract — serve/ mounts these).
+// The runner-facing server ALPNs (frozen contract — serve/ mounts these;
+// see serve.ALPNRunnerNATS for why each version was raised). A runner sends
+// no introduction on them: amberclient.Options.Key stays zero here.
 const (
-	alpnRunnerNATS  = "jobs-runner-nats/4.0"
-	alpnRunnerAmber = "jobs-runner-amber/1.0"
+	alpnRunnerNATS  = "jobs-runner-nats/5.0"
+	alpnRunnerAmber = "jobs-runner-amber/2.0"
 )
+
+// oldDataPaths is what an operator removes from a runner's data directory
+// of 0.36: its cache store and what is named by that store's keys.
+// runner-id stays.
+var oldDataPaths = []string{"store/", "cache/", "refaccess.cbor"}
 
 // Options configures Run.
 type Options struct {
@@ -142,6 +149,11 @@ func Run(ctx context.Context, o Options) error {
 	if abs, err := filepath.Abs(o.DataDir); err == nil {
 		o.DataDir = abs
 	}
+	// A data directory of 0.36 is refused before anything is written to
+	// it: the cache store is of another key family and an older format.
+	if amber.IsOldStore(filepath.Join(o.DataDir, "store")) {
+		return amber.OldDataError("jobs-runner", o.DataDir, oldDataPaths...)
+	}
 	if err := os.MkdirAll(o.DataDir, 0o700); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
 	}
@@ -182,6 +194,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 
 	st, err := amber.Open(filepath.Join(o.DataDir, "store"))
+	if errors.Is(err, amber.ErrOldStore) {
+		return amber.OldDataError("jobs-runner", o.DataDir, oldDataPaths...)
+	}
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}

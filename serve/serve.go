@@ -24,6 +24,7 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/tmc/go-iroh/iroh"
+	irohkey "github.com/tmc/go-iroh/key"
 	"github.com/tmc/go-iroh/netaddr"
 	"github.com/tmc/go-iroh/relay"
 	"golang.org/x/sync/errgroup"
@@ -31,13 +32,22 @@ import (
 	"github.com/jobs-build/jobs-iroh/amber"
 	"github.com/jobs-build/jobs-iroh/bootstrap"
 	"github.com/jobs-build/jobs-iroh/hostaddr"
+	"github.com/jobs-build/jobs-iroh/introduction"
 	"github.com/jobs-build/jobs-iroh/natsiroh"
 	"github.com/jobs-build/jobs-iroh/sched"
 )
 
 // The five service ALPNs of a jobs-server endpoint.
+//
+// The three CLIENT ALPNs are at 2.0 since 0.37, for two reasons at once. The
+// stores moved to amber-store/core 0.12.0, which lays a key out the other
+// way round: a peer of 0.36 computes another key for the same bytes, and
+// would read this server's keys wrongly. And a client now introduces itself
+// on the first stream of every connection (package introduction), which a
+// 1.0 server would read as a request. So mixed releases fail in the
+// handshake instead of in the data.
 const (
-	ALPNBuild = "jobs-build/1.0" // client: submit builds, watch progress
+	ALPNBuild = "jobs-build/2.0" // client: submit builds, watch progress
 	// The runner-NATS ALPN is the FLEET FENCE (sibling-sources design §3.2
 	// [INV]): the sibling-sources arc changed job semantics (KP-keyed
 	// buildrun, ctx-widened defs) in ways an old runner would execute
@@ -52,10 +62,14 @@ const (
 	// for tests: an old runner's buildfrom drops the unknown `test` field
 	// and commits build-from:K_test → the BUILD's F, so the test pipeline
 	// would pin and run the build script as the test (tests design §7).
-	ALPNRunnerNATS  = "jobs-runner-nats/4.0"
-	ALPNRunnerAmber = "jobs-runner-amber/1.0" // runner: CAS object/ref sync
-	ALPNAdmin       = "jobs-admin/1.0"        // admin TUI: observe builds, stats
-	ALPNAmberAdmin  = "jobs-amber-admin/1.0"  // client: CAS ref sync (source up, outputs home)
+	// Bumped to 5.0 (and the runner's amber ALPN to 2.0) for the new key
+	// family of amber-store/core 0.12.0: an old runner computes other keys
+	// for the same trees, so everything it committed — outputs, KP, the
+	// refs it names — would be of the wrong family.
+	ALPNRunnerNATS  = "jobs-runner-nats/5.0"
+	ALPNRunnerAmber = "jobs-runner-amber/2.0" // runner: CAS object/ref sync
+	ALPNAdmin       = "jobs-admin/2.0"        // admin TUI: observe builds, stats
+	ALPNAmberAdmin  = "jobs-amber-admin/2.0"  // client: CAS ref sync (source up, outputs home)
 )
 
 // shutdownGrace bounds how long in-flight protocol handlers may run after
@@ -65,7 +79,9 @@ const shutdownGrace = 10 * time.Second
 // Options configures Run.
 type Options struct {
 	// DataDir holds everything the server owns: store/ (embedded amber
-	// store), nats/ (JetStream state), server.key (endpoint identity).
+	// store), nats/ (JetStream state), refaccess.cbor (the GC's pins and
+	// clocks), server.key (endpoint identity) and format (the marker that
+	// says which release's data this is — see checkDataFormat).
 	DataDir string
 	// BindAddr optionally pins the UDP bind address (e.g. loopback in
 	// tests). Zero value binds the default wildcard.
@@ -114,9 +130,12 @@ type Options struct {
 // the admin surface.
 type Server struct {
 	Endpoint *iroh.Endpoint
-	Store    *amber.Store
-	NATS     *natsserver.Server
-	Sched    *sched.Sched
+	// DataEndpoints are the extra endpoints of sharded transfers
+	// (Options.DataEndpoints), each with an identity of its own.
+	DataEndpoints []*iroh.Endpoint
+	Store         *amber.Store
+	NATS          *natsserver.Server
+	Sched         *sched.Sched
 }
 
 // Run starts the server and blocks until ctx is cancelled, then shuts down
@@ -139,12 +158,26 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("create data dir: %w", err)
 	}
 
+	// Before anything is written: data of 0.36 is refused whole, with a
+	// line that names what to remove (store/ AND nats/ AND refaccess.cbor —
+	// see format.go), instead of the packstore's own message about a
+	// segment version, or no message at all.
+	if amber.IsOldStore(filepath.Join(opts.DataDir, "store")) {
+		return amber.OldDataError("jobs-server", opts.DataDir, oldDataPaths...)
+	}
+	if err := checkDataFormat(opts.DataDir); err != nil {
+		return err
+	}
+
 	sk, err := loadOrCreateSecretKey(filepath.Join(opts.DataDir, "server.key"))
 	if err != nil {
 		return err
 	}
 
 	store, err := amber.Open(filepath.Join(opts.DataDir, "store"))
+	if errors.Is(err, amber.ErrOldStore) {
+		return amber.OldDataError("jobs-server", opts.DataDir, oldDataPaths...)
+	}
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -256,6 +289,7 @@ func Run(ctx context.Context, opts Options) error {
 	// amber ALPNs; TAttach reaches the one amberSrv (and its transfer
 	// tokens) from any of them.
 	var dataRouters []*iroh.Router
+	var dataEndpoints []*iroh.Endpoint
 	if n := min(opts.DataEndpoints, 15); n > 0 {
 		// Bind every endpoint and publish ports + records BEFORE any router
 		// accepts: SetDataPorts/SetDataEndpoints are unsynchronized writes
@@ -318,17 +352,20 @@ func Run(ctx context.Context, opts Options) error {
 			}
 			return recs
 		})
-		amberOnly := map[string]iroh.ProtocolHandler{
-			ALPNRunnerAmber: logConns(log, "runner-amber-data", amberConnHandler(amberSrv)),
-			ALPNAmberAdmin:  logConns(log, "amber-admin-data", amberConnHandler(amberSrv)),
-		}
 		for _, dep := range deps {
+			// A client's shard is introduced for the endpoint it reached:
+			// this data endpoint's own ID, not the server's.
+			amberOnly := map[string]iroh.ProtocolHandler{
+				ALPNRunnerAmber: logConns(log, "runner-amber-data", amberConnHandler(amberSrv)),
+				ALPNAmberAdmin:  introduced(log, "amber-admin-data", dep.ID(), amberConnHandler(amberSrv)),
+			}
 			dr, err := iroh.NewRouter(dep, amberOnly, &iroh.RouterConfig{Logger: log})
 			if err != nil {
 				return fmt.Errorf("data endpoint router: %w", err)
 			}
 			dataRouters = append(dataRouters, dr)
 		}
+		dataEndpoints = deps
 		log.Info("amber data endpoints", "ports", ports)
 	}
 
@@ -336,12 +373,14 @@ func Run(ctx context.Context, opts Options) error {
 	buildSvc := &apiService{log: log.With("service", "build"), sd: sd, store: store, storeDir: storeDir, gc: gcr}
 	adminSvc := &apiService{log: log.With("service", "admin"), sd: sd, store: store, storeDir: storeDir, gc: gcr, admin: true}
 
+	// The runner ALPNs are served as they come; a connection of a client
+	// ALPN is served only once it introduced itself.
 	handlers := map[string]iroh.ProtocolHandler{
 		ALPNRunnerNATS:  logConns(log, "runner-nats", natsiroh.Handler(ns)),
 		ALPNRunnerAmber: logConns(log, "runner-amber", amberConnHandler(amberSrv)),
-		ALPNAmberAdmin:  logConns(log, "amber-admin", amberConnHandler(amberSrv)),
-		ALPNBuild:       logConns(log, "build", buildSvc.handler()),
-		ALPNAdmin:       logConns(log, "admin", adminSvc.handler()),
+		ALPNAmberAdmin:  introduced(log, "amber-admin", ep.ID(), amberConnHandler(amberSrv)),
+		ALPNBuild:       introduced(log, "build", ep.ID(), buildSvc.handler()),
+		ALPNAdmin:       introduced(log, "admin", ep.ID(), adminSvc.handler()),
 	}
 	router, err := iroh.NewRouter(ep, handlers, &iroh.RouterConfig{Logger: log})
 	if err != nil {
@@ -354,7 +393,7 @@ func Run(ctx context.Context, opts Options) error {
 		"data-dir", opts.DataDir,
 	)
 	if opts.Ready != nil {
-		opts.Ready(&Server{Endpoint: ep, Store: store, NATS: ns, Sched: sd})
+		opts.Ready(&Server{Endpoint: ep, DataEndpoints: dataEndpoints, Store: store, NATS: ns, Sched: sd})
 	}
 	if gcr != nil {
 		gcr.start(ctx)
@@ -427,6 +466,47 @@ func amberConnHandler(srv *amberiroh.Server) iroh.ProtocolHandler {
 			})
 		}
 		return g.Wait()
+	})
+}
+
+// introduced wraps the handler of a CLIENT ALPN at the endpoint whose ID is
+// self: a connection is handed to h only after its introduction — the first
+// stream: the client's kept key, signed for this endpoint and this
+// connection — was read, verified and answered with the one byte that says
+// "a jobs-server". Nothing is served before that, because h's own accept
+// loop starts after it.
+//
+// The server keeps no list of keys: it serves whoever comes, as before. The
+// introduction is verified all the same — a client that sends none, or one
+// made for another server or connection, speaks another protocol than this
+// one and is closed with code 4 and the reason in words. What the kept key
+// buys here is the connect log: it names who came, across the fresh key
+// every connection of a client has.
+func introduced(log *slog.Logger, service string, self irohkey.EndpointID, h iroh.ProtocolHandler) iroh.ProtocolHandler {
+	return iroh.ProtocolHandlerFunc(func(ctx context.Context, conn *iroh.Conn) error {
+		l := log.With("service", service, "remote", conn.RemoteID().String())
+		client, err := introduction.Accept(ctx, conn, self, introduction.Server)
+		if err != nil {
+			if errors.Is(err, introduction.ErrNoIntroduction) {
+				// A client races its candidate addresses and introduces
+				// only the winner: the rest end like this, and so does a
+				// connection cut by a shutdown.
+				l.Debug("connection ended before its introduction", "error", err)
+				return nil
+			}
+			if r, ok := introduction.AsRefusal(err); ok {
+				l.Warn("connection refused", "code", r.Code, "reason", r.Reason)
+				return nil
+			}
+			_ = conn.Close()
+			l.Warn("introduction not answered", "error", err)
+			return nil
+		}
+		l = l.With("client", client.String())
+		l.Info("connected")
+		err = h.Accept(ctx, conn)
+		l.Info("disconnected", "error", err)
+		return err
 	})
 }
 

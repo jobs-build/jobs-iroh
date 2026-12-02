@@ -16,5 +16,17 @@ import (
 // build e2e suite lands here.
 func TestMain(m *testing.M) {
 	sandbox.Init()
-	os.Exit(m.Run())
+	// Every remote command loads (and at first use makes) the client's kept
+	// key in its data directory. The default one is under the person's home:
+	// point it at a scratch directory, so that a test that passes no
+	// --data-dir never writes a client.key there.
+	home, err := os.MkdirTemp("", "jobs-client-test-home-")
+	if err != nil {
+		panic(err)
+	}
+	os.Setenv("XDG_DATA_HOME", home)
+	os.Unsetenv("JOBS_DATA_DIR")
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
 }

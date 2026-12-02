@@ -11,10 +11,11 @@ import (
 // lockMode selects the advisory flock mode serializing jobs-client processes
 // on one data dir. The embedded store is single-owner; EX is the v1 default
 // for every command that opens it. SH exists for future read-only downgrades
-// once concurrent read-only opens are verified safe. The packstore takes its
-// own NON-BLOCKING exclusive flock on open, so this lock is what makes a
-// second jobs-client process wait politely instead of failing with
-// "already open".
+// once concurrent read-only opens are verified safe. amber.Open takes the
+// store's own NON-BLOCKING exclusive flock (<store>/lock — the packstore
+// itself only takes a shared one since amber-store/core 0.12.0), so this
+// lock is what makes a second jobs-client process wait politely instead of
+// failing with "held open by another process".
 type lockMode int
 
 const (

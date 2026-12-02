@@ -104,11 +104,30 @@ func (s *Store) IngestSourceDirStats(ctx context.Context, dir string) (key.Key, 
 	})
 }
 
-// IngestSourceDir stores a source directory tree, honoring .amberignore
-// (see BuildSourceDir): files matched by a pattern and the .amberignore control
-// files themselves are excluded. For *source* trees only — build outputs are
-// ingested verbatim via IngestDir.
+// IngestSourceDir stores a source directory tree (see BuildSourceDir):
+// .amberignore is honored — files matched by a pattern, the .amberignore
+// control files themselves and .git are excluded — and the tree is keyed by
+// what it holds: every entry is stored with uid/gid 0 and mtime
+// CoverEpochNano, its mode kept, so two checkouts of one commit get one key.
+// For a checkout the client builds from only — a fetcher's output goes
+// through IngestFetchedDir, build outputs verbatim through IngestDir.
 func (s *Store) IngestSourceDir(ctx context.Context, dir string) (key.Key, error) {
 	k, _, err := s.IngestSourceDirStats(ctx, dir)
+	return k, err
+}
+
+// IngestFetchedDirStats is IngestFetchedDir returning the ingest's write
+// stats.
+func (s *Store) IngestFetchedDirStats(ctx context.Context, dir string) (key.Key, IngestStats, error) {
+	return s.ingest(ctx, func(emit fstree.Emit) (key.Key, error) {
+		return BuildFetchedDir(dir, emit)
+	})
+}
+
+// IngestFetchedDir stores a fetcher's output tree (see BuildFetchedDir):
+// filtered like a source tree (.amberignore honored and dropped, .git
+// excluded), every entry's metadata kept verbatim.
+func (s *Store) IngestFetchedDir(ctx context.Context, dir string) (key.Key, error) {
+	k, _, err := s.IngestFetchedDirStats(ctx, dir)
 	return k, err
 }

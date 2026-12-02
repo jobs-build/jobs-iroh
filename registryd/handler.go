@@ -367,6 +367,12 @@ func (r *registry) serveTags(w http.ResponseWriter, req *http.Request) {
 		for kHex := range server {
 			seen[kHex] = true
 		}
+	} else if _, final := unwelcome(err); final {
+		// A gateway, or a server that refuses this registry: not "the
+		// server is away, serve what we have" but an answer, and the
+		// operator has to see it.
+		r.mapError(w, req, err)
+		return
 	} else {
 		r.log.Warn("tags list: server refs unavailable", "error", err)
 	}
@@ -409,10 +415,19 @@ func (r *registry) writeJSON(w http.ResponseWriter, req *http.Request, v any) {
 }
 
 // mapError translates resolution/assembly failures onto the registry error
-// contract: unknown build → 404, jobs-server unreachable → 503, cancellation
+// contract: unknown build → 404, jobs-server unreachable → 503, a gateway
+// or a server that refuses this registry → 503 with that sentence, cancellation
 // → 503 (a departed client never reads it; a client caught in the daemon's
 // shutdown must not get an implicit empty 200), anything else → 500.
 func (r *registry) mapError(w http.ResponseWriter, req *http.Request, err error) {
+	// A gateway, or a refusal of this registry's key: 503 with the
+	// sentence (the registry's own, or the server's reason), logged —
+	// before the cancellation case, since a refusal also ends contexts.
+	if msg, ok := unwelcome(err); ok {
+		r.log.Warn("registry request not served: "+msg, "path", req.URL.Path)
+		r.writeError(w, http.StatusServiceUnavailable, "UNAVAILABLE", msg)
+		return
+	}
 	switch {
 	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		r.writeError(w, http.StatusServiceUnavailable, "UNAVAILABLE", "request cancelled: "+err.Error())

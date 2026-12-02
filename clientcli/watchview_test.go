@@ -39,7 +39,7 @@ func TestSnapshotBlockMapping(t *testing.T) {
 			{Node: nodeName("import", 13), Phase: wire.PhaseDone},
 		},
 	}
-	lines := snapshotBlock(snap, 45*time.Second)
+	lines := snapshotBlock(snap, 45*time.Second, 0)
 
 	if lines[0] != "[build] running · 3/9 done · 2 running · 1 failed · 45s" {
 		t.Fatalf("header = %q", lines[0])
@@ -62,6 +62,54 @@ func TestSnapshotBlockMapping(t *testing.T) {
 	}
 }
 
+// TestSnapshotBlockCountsOn: a server may send a snapshot only when
+// something changed, so between snapshots a running node's time counts on
+// by the client's own clock (age = time since the snapshot arrived). A
+// queued node's does not: nothing is running.
+func TestSnapshotBlockCountsOn(t *testing.T) {
+	snap := api.Snapshot{
+		Phase:  "running",
+		Counts: wire.Counts{Total: 4, Running: 3},
+		Nodes: []api.NodeSnap{
+			{Node: nodeName("buildrun", 9), Phase: wire.PhaseRunning, Runner: "runner-1", ElapsedMs: 32_000},
+			{Node: nodeName("pin", 10), Phase: wire.PhasePublishing, ElapsedMs: 1_000},
+			{Node: nodeName("import", 11), Phase: wire.PhaseRunning}, // started with the snapshot
+			{Node: nodeName("import", 12), Phase: wire.PhaseQueued, ElapsedMs: 5_000},
+		},
+	}
+	at := func(age time.Duration) string { return strings.Join(snapshotBlock(snap, time.Minute, age), "\n") }
+
+	fresh := at(0)
+	for _, want := range []string{
+		"buildrun:" + hex8(9) + " · runner-1 · 32s",
+		"pin:" + hex8(10) + " · publishing · 1s",
+		"import:" + hex8(12) + " · queued · 5s",
+	} {
+		if !strings.Contains(fresh, want) {
+			t.Fatalf("fresh block missing %q:\n%s", want, fresh)
+		}
+	}
+	if strings.Contains(fresh, "import:"+hex8(11)+" ·") {
+		t.Fatalf("a node that started with the snapshot shows no time yet:\n%s", fresh)
+	}
+
+	later := at(10 * time.Second)
+	for _, want := range []string{
+		"buildrun:" + hex8(9) + " · runner-1 · 42s",
+		"pin:" + hex8(10) + " · publishing · 11s",
+		"import:" + hex8(11) + " · 10s",
+		"import:" + hex8(12) + " · queued · 5s", // not running: its time stands
+	} {
+		if !strings.Contains(later, want) {
+			t.Fatalf("block 10s after the snapshot missing %q:\n%s", want, later)
+		}
+	}
+	// A clock that stepped back must not run a time backwards.
+	if got := at(-time.Hour); !strings.Contains(got, "runner-1 · 32s") {
+		t.Fatalf("negative age changed a time:\n%s", got)
+	}
+}
+
 // TestSnapshotBlockCapsRows: fan-outs beyond the row caps collapse into
 // "… and N more" lines instead of filling the screen.
 func TestSnapshotBlockCapsRows(t *testing.T) {
@@ -76,7 +124,7 @@ func TestSnapshotBlockCapsRows(t *testing.T) {
 			Node: nodeName("buildrun", 20+i), Phase: wire.PhaseFailed,
 		})
 	}
-	lines := snapshotBlock(snap, time.Second)
+	lines := snapshotBlock(snap, time.Second, 0)
 	joined := strings.Join(lines, "\n")
 	if !strings.Contains(joined, "  … and 3 more\n") {
 		t.Fatalf("running overflow line missing:\n%s", joined)
@@ -194,7 +242,7 @@ func TestWatchSummaryAndBlockNameTests(t *testing.T) {
 	if got := watchSummary(plain, snap, 5*time.Second); got != "test: DONE · 5s" {
 		t.Fatalf("watchSummary(test) = %q", got)
 	}
-	if lines := snapshotBlock(snap, time.Second); !strings.HasPrefix(lines[0], "[test] done") {
+	if lines := snapshotBlock(snap, time.Second, 0); !strings.HasPrefix(lines[0], "[test] done") {
 		t.Fatalf("block header = %q", lines[0])
 	}
 }

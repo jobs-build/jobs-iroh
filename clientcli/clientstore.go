@@ -32,6 +32,11 @@ func defaultDataDir() string {
 	return filepath.Join(home, ".local", "share", "jobs-iroh")
 }
 
+// clientOldDataPaths is what a person removes from a client data directory
+// of 0.36: the store (a cache), the fetcher cache named by its keys, and the
+// GC's snapshot of its refs. client.key stays.
+var clientOldDataPaths = []string{"store/", "cache/", "refaccess.cbor"}
+
 // clientStore is the end-user CLI's store access: an embedded
 // amber-store-core store under <data-dir>/store plus the fetcher cache
 // <data-dir>/cache, serialized against concurrent jobs-client processes by
@@ -58,6 +63,11 @@ func openClientStore(dataDir string, mode lockMode) (*clientStore, error) {
 		dataDir = abs
 	}
 	cacheDir := filepath.Join(dataDir, "cache")
+	// A data directory of 0.36 is refused before anything is written to it
+	// (the cache dir and the lock file included).
+	if testStore == nil && amber.IsOldStore(filepath.Join(dataDir, "store")) {
+		return nil, amber.OldDataError("jobs-client", dataDir, clientOldDataPaths...)
+	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
@@ -70,6 +80,12 @@ func openClientStore(dataDir string, mode lockMode) (*clientStore, error) {
 		return nil, err
 	}
 	st, err := amber.Open(filepath.Join(dataDir, "store"))
+	if errors.Is(err, amber.ErrOldStore) {
+		// A client's store is a cache: nothing is lost by removing it,
+		// but it is the person's to remove.
+		release()
+		return nil, amber.OldDataError("jobs-client", dataDir, clientOldDataPaths...)
+	}
 	if err != nil {
 		release()
 		return nil, fmt.Errorf("open embedded store: %w", err)

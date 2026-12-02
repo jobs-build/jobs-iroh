@@ -101,6 +101,10 @@ func (r *registry) assertPins(rec imageRecord) {
 				return
 			}
 			r.pins.retry(due)
+			if msg, ok := unwelcome(err); ok {
+				r.log.Warn("pin-assert not served: " + msg)
+				return
+			}
 			r.log.Debug("pin-assert failed; will retry on the next serve", "error", err)
 		}
 	}()

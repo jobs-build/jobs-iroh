@@ -29,6 +29,7 @@ func dialConns(t *testing.T, ctx context.Context, srv *serve.Server, alpn string
 		ALPN:       alpn,
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
 		Conns:      conns,
+		Key:        keyFor(t, alpn),
 	})
 	if err != nil {
 		t.Fatalf("dial %s (conns=%d): %v", alpn, conns, err)

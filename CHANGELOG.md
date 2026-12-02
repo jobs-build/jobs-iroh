@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+- **Not compatible with 0.36 in either direction.** The stores are on
+  `amber-store/core` 0.12.0, whose keys and segment format differ: every
+  data directory (server, runner, registry, client) is made anew, every
+  key and image tag changes, and everything is built once more. The
+  client ALPNs are `jobs-build/2.0`, `jobs-admin/2.0` and
+  `jobs-amber-admin/2.0`, the runner's `jobs-runner-nats/5.0` and
+  `jobs-runner-amber/2.0`: a peer of 0.36 fails at the dial
+  (`tls: no application protocol`).
+- **A client keeps a key** (`client.key` in its data directory;
+  `jobs-client key` prints its ID) and introduces every connection with
+  it. A jobs-server verifies the introduction and serves whoever comes,
+  as before. Endpoints still have fresh keys.
+- **A gateway can be `JOBS_SERVER`**: `remote-build`, `remote-test`,
+  `watch` and `logs` work there, for a person whose key is registered
+  with it; the admin commands say that a gateway does not serve them.
+- **A source tree is keyed by what it holds**, not by a checkout's times
+  and owners: two checkouts of one commit share their builds.
+- A store is compressed (zstd) and is one process's (its own lock).
+- go-iroh 0.5.1, transport-iroh on the new core.
+- **Moving from 0.36.** There is no conversion. Stop the server, its
+  runners and registries, and start each of 0.37 on a new or emptied data
+  directory; `server.key` (so the server's endpoint ID), `runner-id` and a
+  `client.key` stay. Each binary refuses a data directory of 0.36 with one
+  line that names what to remove, and touches nothing in it — server:
+  `store/`, `nats/`, `refaccess.cbor`; runner: `store/`, `cache/`,
+  `refaccess.cbor`; registry: `store/`, `repos/`, `blobs/`; client:
+  `store/`, `cache/`, `refaccess.cbor`. The server also writes
+  `<data-dir>/format` at its first start and refuses data without it, so a
+  new store never runs on an old `nats/` or `refaccess.cbor`. Every build
+  runs once more, every image tag changes, pins are set anew.
+- **Mixed releases fail at the dial.** A 0.36 client at a 0.37 server gets
+  the raw `tls: no application protocol`. A 0.37 client at a 0.36 server
+  says so in words before that line: `… the server does not speak
+  jobs-admin/2.0: it is of another release of jobs-iroh than this client
+  (0.36 and before speak the 1.0 protocols), or no jobs server: …`.
+- **`jobs-client key`** prints the kept key's endpoint ID (64 hex
+  characters), making the key at first use. `watch`, `logs`, `status`,
+  `diagnose`, `delete`, `retry`, `admin` and `tui` gain `--data-dir`
+  (`JOBS_DATA_DIR`) for the key; they open no store and take no lock. A
+  server that does not take the client is reported as `jobs-client: the
+  server refused this client: <reason>` — the server's reason verbatim —
+  and nothing retries it; at a gateway the commands it does not serve say
+  `jobs-client: <command> is not served by a gateway` and send nothing.
+- **The registry keeps a key of its own** (`client.key` in its data
+  directory) and introduces both of its dials with it. At start it dials
+  the store once, for at most 10 seconds: at a gateway, or at a server that
+  refuses its key, it exits with that sentence or the reason; with no
+  answer it starts as before and serves what it has. A later dial that
+  meets a gateway or a refusal answers that request 503.
+- The classic watch block (`--no-tui`, old servers) counts a running
+  node's time on by the client's clock between snapshots — a server may
+  send a snapshot only when something changed.
 - **A server with more than 131,072 refs serves images again, and keeps
   its pins across restarts** (issue #22). Nothing transfers the whole ref
   list any more, and transport-iroh is unchanged (v0.4.1): the registry

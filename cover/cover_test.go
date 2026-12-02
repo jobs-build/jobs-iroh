@@ -291,22 +291,33 @@ func touchAll(t *testing.T, src string) {
 
 // TestDeriveLegacyNormalizes: no Sources (a legacy or root build) — Derive
 // normalizes the WHOLE env tree, so KP is immune to an mtime-only touch of
-// the entire tree but re-keys on any content change.
+// the entire tree but re-keys on any content change. The times arrive
+// through a verbatim IngestDir: a source ingest (IngestSourceDir) drops them
+// itself since 0.37, and Derive must still normalize a tree that carries
+// them (a fetched one).
 func TestDeriveLegacyNormalizes(t *testing.T) {
 	s := newStore(t)
 	ctx := t.Context()
 	src := deriveFixture(t)
 	pinned := builddef.Pinned{}
 	pb := encodePinned(t, pinned)
+	verbatim := func() key.Key {
+		t.Helper()
+		root, err := s.IngestDir(ctx, src)
+		if err != nil {
+			t.Fatalf("IngestDir: %v", err)
+		}
+		return root
+	}
 
-	root1 := ingest(t, s, src)
+	root1 := verbatim()
 	kp1, err := cover.Derive(ctx, s, pb, pinned, "linux/amd64", root1)
 	if err != nil {
 		t.Fatalf("Derive: %v", err)
 	}
 
 	touchAll(t, src)
-	root2 := ingest(t, s, src)
+	root2 := verbatim()
 	if root1 == root2 {
 		t.Fatal("mtime touch did not re-key the source tree — fixture broken (amber hashes mtime)")
 	}

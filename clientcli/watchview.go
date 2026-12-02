@@ -36,7 +36,15 @@ func isActivePhase(phase string) bool {
 // (elapsed is the client's watch clock), the running rows with the SERVER-
 // computed per-node elapsed (clock-skew safety), and any hard-failure rows
 // with their error summaries.
-func snapshotBlock(snap api.Snapshot, elapsed time.Duration) []string {
+//
+// age is how long ago the snapshot arrived, by the client's own clock. The
+// server computes ElapsedMs when it sends a snapshot, and a server may send
+// one only when something changed: through a long quiet step the block is
+// redrawn from the same snapshot every second, and without age a running
+// node's time would stand still. So a running node's time counts on from
+// the snapshot — the same thing the TUI views do (tui.detailEntries, the
+// build view's tree rows).
+func snapshotBlock(snap api.Snapshot, elapsed, age time.Duration) []string {
 	c := snap.Counts
 	head := fmt.Sprintf("[%s] %s · %d/%d done · %d running", tui.RequestKind(snap), snap.Phase, c.Done, c.Total, c.Running)
 	if c.Failed > 0 {
@@ -61,8 +69,12 @@ func snapshotBlock(snap api.Snapshot, elapsed time.Duration) []string {
 		if n.Runner != "" {
 			l += " · " + n.Runner
 		}
-		if n.ElapsedMs > 0 {
-			l += " · " + formatDur(time.Duration(n.ElapsedMs)*time.Millisecond)
+		d := time.Duration(n.ElapsedMs) * time.Millisecond
+		if n.Phase == wire.PhaseRunning || n.Phase == wire.PhasePublishing {
+			d += max(age, 0)
+		}
+		if d > 0 {
+			l += " · " + formatDur(d)
 		}
 		lines = append(lines, l)
 	}

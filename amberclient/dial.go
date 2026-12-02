@@ -26,8 +26,18 @@ import (
 // addresses for the race. With direct addrs it parses/resolves them and
 // binds a bare endpoint — no discovery, no relays. Without them it binds
 // with the full resolver stack and resolves the endpoint ID.
+//
+// Either way the endpoint gets a FRESH key, made here: a relay keeps one
+// session for an endpoint ID, so the client's kept key (Options.Key) must
+// never bind an endpoint — two endpoints with one key stall each other
+// within seconds. The kept key signs an introduction for each connection
+// instead (package introduction), and that names this endpoint's ID.
 func bindAndResolve(ctx context.Context, id irohkey.EndpointID, addrs []string, bindAddr netip.AddrPort) (*iroh.Endpoint, []netaddr.TransportAddr, error) {
-	var bindOpts []iroh.Option
+	sk, err := irohkey.GenerateSecretKey()
+	if err != nil {
+		return nil, nil, fmt.Errorf("amberclient: generate key: %w", err)
+	}
+	bindOpts := []iroh.Option{iroh.WithSecretKey(sk)}
 	if bindAddr.IsValid() {
 		bindOpts = append(bindOpts, iroh.WithBindAddr(bindAddr))
 	}
@@ -44,10 +54,6 @@ func bindAndResolve(ctx context.Context, id irohkey.EndpointID, addrs []string, 
 		return ep, cands, nil
 	}
 
-	sk, err := irohkey.GenerateSecretKey()
-	if err != nil {
-		return nil, nil, fmt.Errorf("amberclient: generate key: %w", err)
-	}
 	pkarrResolver, err := iroh.N0PkarrResolver(nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("amberclient: pkarr resolver: %w", err)
@@ -76,7 +82,6 @@ func bindAndResolve(ctx context.Context, id irohkey.EndpointID, addrs []string, 
 	// (The direct-addr branch above skips it deliberately: no relays there, so
 	// there is nothing to probe against.)
 	ep, err := iroh.Bind(ctx, append(bindOpts,
-		iroh.WithSecretKey(sk),
 		iroh.WithAddressLookup(&services),
 		iroh.WithRelayMode(relay.ModeDefault()),
 		iroh.WithNetReport(),

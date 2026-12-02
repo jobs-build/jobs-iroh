@@ -18,7 +18,10 @@ func main() {
 	// anything.
 	sandbox.Init()
 	if err := clientcli.App().Run(os.Args); err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
+		// ErrorLine: "error: …", but for a server's refusal of this
+		// client and for a command a gateway does not serve, which are
+		// sentences of their own.
+		fmt.Fprintln(os.Stderr, clientcli.ErrorLine(err))
 		os.Exit(1)
 	}
 }

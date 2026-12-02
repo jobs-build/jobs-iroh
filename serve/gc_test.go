@@ -8,7 +8,6 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/tmc/go-iroh/iroh"
-	"github.com/tmc/go-iroh/netaddr"
 
 	"github.com/jobs-build/jobs-iroh/amberclient"
 	"github.com/jobs-build/jobs-iroh/reftrack"
@@ -72,22 +71,7 @@ func startGCServerIn(t *testing.T, ctx context.Context, dir string) (*Server, *g
 		t.Fatal("gc runner not captured")
 	}
 
-	clientEP, err := iroh.Bind(ctx, iroh.WithBindAddr(netip.AddrPortFrom(netip.IPv6Loopback(), 0)))
-	if err != nil {
-		t.Fatalf("bind client endpoint: %v", err)
-	}
-	t.Cleanup(func() { clientEP.Shutdown(ctx) })
-
-	dial := func(alpn string) *iroh.Conn {
-		addr := netaddr.NewEndpointAddr(srv.Endpoint.ID()).WithIP(srv.Endpoint.LocalAddr())
-		conn, err := clientEP.Connect(ctx, addr, alpn)
-		if err != nil {
-			t.Fatalf("connect %s: %v", alpn, err)
-		}
-		t.Cleanup(func() { conn.Close() })
-		return conn
-	}
-	return srv, gcr, dial
+	return srv, gcr, testDialer(t, ctx, srv)
 }
 
 func TestGCSweepExpiresAndSpares(t *testing.T) {
@@ -121,6 +105,7 @@ func TestGCSweepExpiresAndSpares(t *testing.T) {
 		Addrs:      []string{srv.Endpoint.LocalAddr().String()},
 		ALPN:       ALPNAmberAdmin,
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
+		Key:        testClientKey(t),
 	})
 	if err != nil {
 		t.Fatal(err)

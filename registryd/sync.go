@@ -12,6 +12,7 @@ import (
 
 	"github.com/jobs-build/jobs-iroh/amber"
 	"github.com/jobs-build/jobs-iroh/amberclient"
+	"github.com/jobs-build/jobs-iroh/introduction"
 )
 
 // reconnSync wraps amberclient with redial-on-failure (the runnerd pattern):
@@ -88,6 +89,35 @@ func (r *reconnSync) GetRef(ctx context.Context, name string) (amberclient.RefIn
 	return ri, err
 }
 
+// errGateway is the registry's sentence for a server that turned out to be
+// a gateway. A gateway serves a client's own builds; a registry needs the
+// admin refs API and pins, which no gateway has.
+var errGateway = errors.New("jobs-registry is not served by a gateway")
+
+// unwelcome reports the two answers that asking again does not change —
+// the server is a gateway, or it refused this registry's key — with the
+// sentence for the log, the HTTP reply and the exit: the registry's own for
+// a gateway, the server's reason, verbatim, for a refusal.
+func unwelcome(err error) (string, bool) {
+	if err == nil {
+		return "", false
+	}
+	if errors.Is(err, errGateway) {
+		return errGateway.Error(), true
+	}
+	if r, ok := introduction.AsRefusal(err); ok {
+		return "the server refused this registry: " + r.Reason, true
+	}
+	return "", false
+}
+
+// probe dials the server once (keeping the connection for the first
+// request when it worked): Run's start check.
+func (r *reconnSync) probe(ctx context.Context) error {
+	_, err := r.client(ctx)
+	return err
+}
+
 // do runs op on the current client, dialing lazily and retrying once on a
 // fresh connection after a transport failure.
 //
@@ -105,6 +135,10 @@ func (r *reconnSync) do(ctx context.Context, op func(*amberclient.Client) error)
 		err = op(c)
 		if err == nil || isRemoteVerdict(err) || ctx.Err() != nil {
 			return err
+		}
+		if _, final := unwelcome(err); final {
+			r.drop(c)
+			return err // refused for good: a redial would be refused again
 		}
 		r.drop(c)
 		if attempt >= 1 {
@@ -130,6 +164,12 @@ func (r *reconnSync) client(ctx context.Context) (*amberclient.Client, error) {
 	c, err := amberclient.Dial(ctx, r.opts)
 	if err != nil {
 		return nil, err
+	}
+	if c.Gateway() {
+		// Only the introduction went out; nothing is sent on a
+		// gateway's connection.
+		_ = c.Close()
+		return nil, errGateway
 	}
 	r.cur = c
 	return c, nil

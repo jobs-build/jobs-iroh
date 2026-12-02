@@ -38,15 +38,24 @@ import (
 
 	"github.com/jobs-build/jobs-iroh/amber"
 	"github.com/jobs-build/jobs-iroh/amberclient"
+	"github.com/jobs-build/jobs-iroh/introduction"
 	"github.com/jobs-build/jobs-iroh/runner"
 )
 
 // alpnAmberAdmin is serve.ALPNAmberAdmin, declared locally so the registry
 // binary does not link the server composition (the repo-wide convention for
 // dial-side packages).
-const alpnAmberAdmin = "jobs-amber-admin/1.0"
+const alpnAmberAdmin = "jobs-amber-admin/2.0"
 
 const shutdownGrace = 10 * time.Second
+
+// startProbe bounds the one dial the registry makes at start to learn what
+// it was pointed at (see Run).
+const startProbe = 10 * time.Second
+
+// oldDataPaths is what an operator removes from a registry's data directory
+// of 0.36: the store and everything named by its keys. client.key stays.
+var oldDataPaths = []string{"store/", "repos/", "blobs/"}
 
 // Options configures the registry daemon.
 type Options struct {
@@ -58,8 +67,10 @@ type Options struct {
 	// skips discovery and relays (see amberclient.Options.Addrs).
 	Addrs []string
 
-	// DataDir holds the registry's private amber store, the blob cache and
-	// the per-image records. The store dir is flocked — one process only.
+	// DataDir holds the registry's private amber store, the blob cache,
+	// the per-image records and client.key — the key of its own this
+	// registry introduces itself to the server with. The store dir is
+	// flocked — one process only.
 	DataDir string
 
 	// Listen is the HTTP listen address for the registry API.
@@ -104,7 +115,7 @@ type registry struct {
 	log             *slog.Logger
 	st              *amber.Store
 	sync            *reconnSync
-	adminOpts       amberclient.Options // jobs-admin/1.0 dial for the paged refs API (tags)
+	adminOpts       amberclient.Options // jobs-admin/2.0 dial for the paged refs API (tags)
 	blobs           *blobCache
 	layers          *layerIndex
 	pins            *pinAsserter
@@ -144,13 +155,28 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return fmt.Errorf("resolve data dir: %w", err)
 	}
+	// A data directory of 0.36 is refused before anything is written to
+	// it: its store is of another key family (and an older format), and
+	// repos/ and blobs/ name images by those keys.
+	if amber.IsOldStore(filepath.Join(dataDir, "store")) {
+		return amber.OldDataError("jobs-registry", dataDir, oldDataPaths...)
+	}
 	for _, sub := range []string{"", "repos"} {
 		if err := os.MkdirAll(filepath.Join(dataDir, sub), 0o700); err != nil {
 			return err
 		}
 	}
+	// The registry's own kept key: both of its dials (the store, and the
+	// admin API for the tag list) are introduced with it.
+	key, err := introduction.LoadOrCreateKey(dataDir)
+	if err != nil {
+		return err
+	}
 
 	st, err := amber.Open(filepath.Join(dataDir, "store"))
+	if errors.Is(err, amber.ErrOldStore) {
+		return amber.OldDataError("jobs-registry", dataDir, oldDataPaths...)
+	}
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -163,9 +189,26 @@ func Run(ctx context.Context, o Options) error {
 		ALPN:       alpnAmberAdmin,
 		BindAddr:   o.BindAddr,
 		Conns:      o.SyncConns,
+		Key:        key,
 		Logger:     syncLog,
 	}, st, syncLog)
 	defer sc.Close()
+
+	// What was this registry pointed at? One dial of the store, bounded. A
+	// gateway does not serve a registry (it needs the admin refs API and
+	// pins), and a server that refuses this registry's key will not change
+	// its mind: both end the start with the sentence or the server's
+	// reason. No answer is not an answer: the registry starts as ever and
+	// serves what its store has, offline.
+	pctx, cancelProbe := context.WithTimeout(ctx, startProbe)
+	err = sc.probe(pctx)
+	cancelProbe()
+	if msg, ok := unwelcome(err); ok {
+		return errors.New(msg)
+	}
+	if err != nil && ctx.Err() == nil {
+		log.Warn("jobs-server did not answer at start; serving what the store has until it does", "error", err)
+	}
 
 	r := &registry{
 		log:  log,
@@ -176,6 +219,7 @@ func Run(ctx context.Context, o Options) error {
 			Addrs:      o.Addrs,
 			ALPN:       alpnAdmin,
 			BindAddr:   o.BindAddr,
+			Key:        key,
 			Logger:     syncLog,
 		},
 		blobs:           &blobCache{dir: filepath.Join(dataDir, "blobs"), log: log},
