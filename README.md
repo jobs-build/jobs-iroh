@@ -21,11 +21,16 @@ images). One server endpoint, five ALPNs:
 
 | ALPN | Who | What |
 |---|---|---|
-| `jobs-build/1.0` | client | submit builds, watch, logs, cancel |
-| `jobs-runner-nats/4.0` | runner | NATS tunnel to the embedded scheduler |
-| `jobs-runner-amber/1.0` | runner | store sync (objects + refs) |
-| `jobs-admin/1.0` | client (TUI), registry (tag list) | observe builds, stats, fleet, refs (paged), cancel/delete/retry, diagnose |
-| `jobs-amber-admin/1.0` | client / registry | push source trees up, pull outputs home |
+| `jobs-build/2.0` | client | submit builds, watch, logs, cancel |
+| `jobs-runner-nats/5.0` | runner | NATS tunnel to the embedded scheduler |
+| `jobs-runner-amber/2.0` | runner | store sync (objects + refs) |
+| `jobs-admin/2.0` | client (TUI), registry (tag list) | observe builds, stats, fleet, refs (paged), cancel/delete/retry, diagnose |
+| `jobs-amber-admin/2.0` | client / registry | push source trees up, pull outputs home |
+
+A client (and a registry) introduces itself on every connection of the
+three client ALPNs with a key it keeps — see [The client's key](#the-clients-key).
+Runners send no introduction. Releases that do not fit — 0.36 and before
+speak the 1.0 protocols — fail at the dial.
 
 ## A build file
 
@@ -132,7 +137,32 @@ retries and server restarts (`--json` for the machine-friendly shape).
 
 Local and remote builds share the same canonical definitions, so the same
 source yields the same build identity K/F everywhere — remote outputs pulled
-home join the local cache and vice versa.
+home join the local cache and vice versa. A source tree is keyed by what it
+holds, not by a checkout's times and owners: two checkouts of one commit
+share their builds.
+
+### The client's key
+
+A client keeps one ed25519 key a machine's user: `client.key` in its data
+directory (`--data-dir`, `JOBS_DATA_DIR`, else `$XDG_DATA_HOME/jobs-iroh`,
+else `~/.local/share/jobs-iroh`), mode 0600, made at first use.
+
+```sh
+jobs-client key          # prints the key's ID: 64 hex characters
+```
+
+Every remote command introduces each of its connections with that key (its
+endpoints still have fresh keys — the kept key only signs). A `jobs-server`
+verifies the introduction and serves whoever comes, as before: nothing to
+configure, no key to register. `watch`, `logs`, `status`, `diagnose`,
+`delete`, `retry`, `admin` and `tui` take `--data-dir` for the key alone.
+
+`JOBS_SERVER` may also name a **gateway** — a program that speaks the client
+protocol in front of another scheduler and serves the person a key is
+registered to. `remote-build`, `remote-test`, `watch` and `logs` work
+there; the admin commands say `jobs-client: <command> is not served by a
+gateway`. A server that does not take the client says why:
+`jobs-client: the server refused this client: <reason>`.
 
 ## Registry: docker pull a build
 
@@ -156,10 +186,34 @@ straight from that store on every request rather than stored as blobs, so
 serving costs CPU per pull instead of disk, and `--cache-ttl` (default 24h)
 now expires only the small manifest/config blobs. Size the volume for the
 store, which holds every synced build and is never reclaimed.
+The registry keeps a key of its own (`client.key` in its data directory)
+and introduces itself to the server with it. It needs a `jobs-server`: at a
+gateway, or at a server that refuses its key, it exits at start (one dial,
+at most 10 seconds); with no answer it starts and serves what it has.
 The registry is pull-only and speaks plain HTTP:
 terminate TLS at an ingress or mark it insecure in the container runtime.
 A sample k8s Deployment lives in
 [`deploy/jobs-registry/`](deploy/jobs-registry/).
+
+## Moving from 0.36
+
+0.37 is not compatible with 0.36 in either direction: the stores are on
+amber-store/core 0.12.0 (other keys, another segment format, no
+conversion) and every ALPN has a new version. Stop the server, its runners
+and registries, and start each of 0.37 on a new or emptied data directory:
+
+| Binary | Remove | Keep |
+|---|---|---|
+| `jobs-server` | `store/`, `nats/`, `refaccess.cbor` | `server.key` — the endpoint ID stays |
+| `jobs-runner` | `store/`, `cache/`, `refaccess.cbor` | `runner-id` |
+| `jobs-registry` | `store/`, `repos/`, `blobs/` | `client.key` |
+| `jobs-client` | `store/`, `cache/`, `refaccess.cbor` | `client.key` |
+
+Each binary refuses a data directory of 0.36 with one line that names what
+to remove, and touches nothing in it. Everything is built once more, every
+key — so every image tag — changes, and pins have to be set anew. A peer of
+the other release fails at the dial (`tls: no application protocol`; a 0.37
+client adds that the server does not speak its protocol).
 
 ## Images
 

@@ -32,10 +32,11 @@ Four pillars carry the whole design:
 
 ```
         jobs-client                          jobs-runner (×N)
-   private store (flock)                private store + sandbox
-        │ jobs-build/1.0                      │ jobs-runner-nats/4.0
-        │ jobs-admin/1.0                      │ jobs-runner-amber/1.0
-        │ jobs-amber-admin/1.0                │
+   private store (flock) + client.key   private store + sandbox
+        │ jobs-build/2.0                      │ jobs-runner-nats/5.0
+        │ jobs-admin/2.0                      │ jobs-runner-amber/2.0
+        │ jobs-amber-admin/2.0                │
+        │ (each connection introduced)        │ (no introduction)
         └───────────────┐        ┌────────────┘
                  iroh QUIC — one server endpoint, five ALPNs
                           jobs-server
@@ -58,22 +59,39 @@ Three binaries:
 A fourth, optional binary — **`jobs-registry`** (§10.1) — is a read-only OCI
 registry that serves build outputs as pullable container images. Like the
 runner it is purely a dial-side peer: a private store synced on demand over
-`jobs-amber-admin/1.0` (plus the paged admin `refs` API on `jobs-admin/1.0`
+`jobs-amber-admin/2.0` (plus the paged admin `refs` API on `jobs-admin/2.0`
 for its tag list), and an HTTP face speaking the Distribution API.
 
-| ALPN | Peer | Purpose |
-|---|---|---|
-| `jobs-build/1.0` | client | submit a build or test, watch progress, fetch logs, cancel, retry |
-| `jobs-runner-nats/4.0` | runner | NATS tunnel — each stream proxies to the embedded NATS server |
-| `jobs-runner-amber/1.0` | runner | store sync (objects + refs) |
-| `jobs-admin/1.0` | client / TUI / registry | requests, fleet, stats, refs browse (paged — also the registry's tag list), cancel/delete/retry, diagnose |
-| `jobs-amber-admin/1.0` | client / registry | store sync — push source trees up, pull outputs (and images-to-be) home |
+| ALPN | Peer | Introduced | Purpose |
+|---|---|---|---|
+| `jobs-build/2.0` | client | yes | submit a build or test, watch progress, fetch logs, cancel, retry |
+| `jobs-runner-nats/5.0` | runner | no | NATS tunnel — each stream proxies to the embedded NATS server |
+| `jobs-runner-amber/2.0` | runner | no | store sync (objects + refs) |
+| `jobs-admin/2.0` | client / TUI / registry | yes | requests, fleet, stats, refs browse (paged — also the registry's tag list), cancel/delete/retry, diagnose |
+| `jobs-amber-admin/2.0` | client / registry | yes | store sync — push source trees up, pull outputs (and images-to-be) home |
+
+**The ALPN versions are the release fence.** 0.37 raised all five at once.
+The three client ALPNs went from 1.0 to 2.0 for two reasons: the stores
+moved to amber-store/core 0.12.0, which lays a key out the other way round
+(§2) — a peer of 0.36 computes another key for the same bytes — and a
+client now introduces itself on the first stream of every connection (§5),
+which a 1.0 server would read as a request. The runner ALPNs
+(`jobs-runner-nats/4.0` → `5.0`, `jobs-runner-amber/1.0` → `2.0`) were
+raised for the key family alone: runners take work straight off JetStream
+queues, where no handshake stops them, and an old runner would commit
+outputs, KPs and ref names of the wrong family (the same reasoning as every
+earlier bump of the NATS ALPN: raise it whenever an old runner would
+produce wrong results rather than clean errors). Mixed releases therefore
+fail in the TLS handshake (`tls: no application protocol`) instead of in
+the data.
 
 Server data dir (`--data-dir`, default `~/.local/share/jobs-iroh/server`):
 `server.key` (hex-encoded iroh secret key, 0600 — deleting it changes the
-endpoint identity), `store/` (object packstore + Pebble refstore), `nats/`
-(JetStream storage). On boot the server seeds the bootstrap artifacts (§7)
-and logs its endpoint ID — the value every `--server` flag consumes.
+endpoint identity), `store/` (object packstore + SQLite refstore), `nats/`
+(JetStream storage), `refaccess.cbor` (the GC's pins and clocks) and
+`format` (the marker that says which release's data this is — §4). On boot
+the server seeds the bootstrap artifacts (§7) and logs its endpoint ID —
+the value every `--server` flag consumes.
 
 **Discovery.** Unless `--no-announce`, the server announces itself three
 ways: direct interface addresses (auto-detected and filtered — loopback,
@@ -93,10 +111,35 @@ OS-independent; local builds and runners are Linux-only.
 
 Two hash families name everything. Both are amber *file keys*: the input
 bytes are chunked with pinned parameters — content-defined byte chunking
-(min 32 KiB / normal 128 KiB / max 256 KiB) and item-chunker bit width 7 —
-and the root hash of the resulting tree is the key. These parameters are
-**identity-critical**: changing them changes every key and breaks
-deduplication between stores. Never change them.
+(amber-store/core's library defaults, taken by name: min 32 KiB / normal
+512 KiB / max 1 MiB) and item-chunker bit width 7 — and the root hash of
+the resulting tree is the key. These parameters are **identity-critical**:
+changing them changes every key and breaks deduplication between stores.
+Never change them. A file of at most 32 KiB is keyed as its one blob
+without running a chunker — the chunker never cuts inside its minimum size,
+so the key is the same at every length; the shortcut is speed only
+(`amber.BuildFile`).
+
+**The key family.** Keys are those of amber-store/core 0.12.0: 32 bytes with
+the truncated hash first and the header byte last (core 0.9.0 reversed the
+layout). A peer on core 0.0.7 — every jobs-iroh up to 0.36 — computes
+another key for the same bytes; there is no conversion, which is why 0.37
+raised every ALPN (§1) and refuses data directories of 0.36 (§4). One key is
+pinned by a test: `FileKey` of 3 MiB of `rand.New(rand.NewSource(42))` is
+`53503fd37684c707084cc91820248fdfcc09565c5dcb880d3218e44700003012`.
+
+**A source tree is keyed by what it holds.** A source ingest
+(`amber.IngestSourceDir`: the local `--source` build and the tree a
+`remote-build` pushes) stores every entry with uid and gid 0 and mtime
+`CoverEpochNano`, its mode kept — a checkout's owners and times are not
+content. Two checkouts of one commit therefore get one tree key, one
+definition, one K and one F: they share their builds, and a second submit
+pushes nothing. Both sides of the client protocol have to agree on this, a
+gateway (§5) included. A *fetcher's* output is not a checkout: its metadata
+is what the fetcher produced and is kept verbatim
+(`amber.IngestFetchedDir`, same `.amberignore`/`.git` filtering) — the
+runner's import ingest uses that. Build outputs are stored verbatim
+(`IngestDir`).
 
 Definitions are hashed as canonical CBOR:
 
@@ -279,15 +322,53 @@ The store's named refs are the entire system state:
 ## 4. The store
 
 Every process embeds the same store, built on the `amber-store-core`
-library: an object **packstore** (chunked, deduplicated, content-addressed)
-plus a Pebble-backed **refstore** (name → key), guarded by a flock — one
-process per store; the client additionally serializes its own invocations
-with a store-level flock (exclusive for local builds, shared for
-remote-build).
+library (v0.12.0): an object **packstore** (chunked, deduplicated,
+content-addressed, zstd-compressed — core compresses only when asked, and
+compression changes no key) plus a SQLite **refstore** (name → key,
+`<store>/refs/refs.sqlite`). **A store is one process's.** The core halves
+no longer enforce that — the packstore takes only a shared flock, SQLite
+serializes writers by itself — and jobs-iroh relies on it (one GC collector
+a store), so `amber.Open` takes the store's own lock: an exclusive
+non-blocking flock on `<store>/lock`, held until `Close`; a second open
+fails with an error wrapping `EWOULDBLOCK`. The client additionally
+serializes its own invocations with a data-dir flock (`store.lock`:
+exclusive for local builds, shared for remote-build), which is what makes a
+second `jobs-client` wait instead of failing.
+
+**Data of 0.36 is refused, never converted.** A 0.36 store is of the other
+key family and an older segment format. `amber.Open` detects it before
+anything is written to the directory, the lock file included, and returns
+`ErrOldStore`. The sign is Pebble's, in the store's `refs/`: a `MANIFEST-*`
+file — every 0.36 store has one from its first open, an empty one included,
+and no store of core 0.12.0 has — or a `pebble-migrated/` directory, which
+core 0.12.0 leaves behind when it imports a Pebble refstore without a word
+(old keys and all). Neither the segment version nor the packstore's own
+error is enough: a 0.36 store without a segment opens silently. Each binary
+turns the sentinel into one line that names its data directory and what to
+remove from it (`amber.OldDataError`):
+
+| Binary | Remove | Keep |
+|---|---|---|
+| `jobs-server` | `store/`, `nats/`, `refaccess.cbor` | `server.key` (the endpoint ID stays) |
+| `jobs-runner` | `store/`, `cache/`, `refaccess.cbor` | `runner-id` |
+| `jobs-registry` | `store/`, `repos/`, `blobs/` | `client.key` |
+| `jobs-client` | `store/`, `cache/`, `refaccess.cbor` | `client.key` |
+
+The server's data is more than its store — `nats/` holds queued jobs,
+results, failures and statuses under old node names and keys,
+`refaccess.cbor` old pins and clocks — so it also writes a format marker,
+`<data-dir>/format` (`2` for 0.37), at its first start, before `store/` and
+`nats/` are made. With no marker and any of `store/`, `nats/` and
+`refaccess.cbor` there, it refuses with the same line: a new store must not
+run on an old queue or old pins. `server.key` alone is a first start. A
+marker of another format is another release's data and is refused with a
+line of its own. After the move every build runs once more, every key (and
+so every image tag) changes, and pins are set anew.
 
 The store seam (`amber/`) provides: ingest (`IngestFile`, `IngestDir`,
-`IngestSourceDir` — the latter honors `.amberignore` and drops control
-files), pure hashing (`FileKey` computes a key without storing — the same
+`IngestSourceDir` and `IngestFetchedDir` — the latter two honor
+`.amberignore`, drop control files and `.git`; the source ingest also
+normalizes owners and times, §2), pure hashing (`FileKey` computes a key without storing — the same
 code path as ingest, so hash-then-store can never disagree), tree assembly
 (`BuildFromTree`, `BuildStoreTree`, `TreeSubdir`), resolution
 (`ResolveBuildOutput`/`ResolveBuildArtifact` follow `build-from:K` → F →
@@ -360,7 +441,73 @@ closure is present — objects-before-ref holds across the wire too.
 
 ## 5. Transport
 
-**Client API framing** (`jobs-build/1.0`, `jobs-admin/1.0`): each frame is a
+**The introduction** (`introduction/`). A client keeps one ed25519 key (§10)
+and shows on every connection of a client ALPN that it holds it. The first
+stream a client opens on a connection carries one frame and nothing else,
+108 bytes, and the stream's end. The frame is a **wire contract** shared
+with gateways (below) — a fixed test vector pins every byte:
+
+| Bytes | |
+|---|---|
+| 4 | `JGI1` |
+| 32 | the kept key's endpoint ID |
+| 8 | good until: Unix seconds, big-endian (a client signs for ten minutes) |
+| 64 | ed25519 signature by the kept key |
+
+The signature is over, in this order: the 28 bytes `jobs-gateway
+introduction v1`, the server's endpoint ID (32), the connection's own
+endpoint ID (32) and good-until (8). "The server" is the endpoint the
+connection reached — for a shard at a data endpoint (§4) that is the data
+endpoint's own ID — so an introduction cannot be replayed on another
+connection or at another server.
+
+**The kept key binds no endpoint.** A relay keeps one session for an
+endpoint ID: two endpoints with one key stall each other within seconds,
+and a client binds an endpoint for the API, one for the store and one for
+each shard, with commands running side by side. So every endpoint a client
+binds has a fresh key, made explicitly at the bind, and the kept key only
+signs.
+
+The server reads the frame — bounded: 108 bytes and the end of the stream,
+within 10 seconds — checks the signature against the endpoint ID QUIC
+proved for the connection and against its own ID, checks the end (no more
+than two minutes past, no more than a day ahead of its clock), answers
+**one byte** on that stream and ends it, so the stream is fully ended on
+both sides and gives its credit back:
+
+- `0x01` — a jobs-server: it serves everything.
+- `0x02` — a gateway: it serves a client's own requests only (§10).
+
+The client takes either as welcome, remembers which it got, and treats any
+other byte as an error. A connection the server does not take is closed
+instead, with an application close code and a reason in words, which the
+client prints verbatim and does not retry:
+
+| Code | Meaning | Sent by |
+|---|---|---|
+| 1 | the key is not registered | gateway |
+| 2 | the key's owner may not use this | gateway |
+| 3 | the gateway could not find out whose key it is; try again later | gateway |
+| 4 | no introduction, or a wrong one (the reason says what; for a clock that is off it gives both times) | either |
+
+A jobs-server wraps the handler of each client ALPN — at the main endpoint
+and, for `jobs-amber-admin/2.0`, at each data endpoint under that
+endpoint's ID — so that **no request is served on a connection before its
+introduction is accepted** (`serve.introduced`). It verifies and then
+serves whoever comes: it keeps no list of keys and needs no configuration
+(§11); what the kept key buys there is the connect log, which names the
+client across the fresh key each of its connections has. A client races
+its candidate addresses and introduces only the winner; the connections it
+drops end with no introduction, which is no refusal and is logged at debug.
+The runner ALPNs carry no introduction.
+
+A **gateway** is a program that speaks the client protocol over iroh in
+front of another scheduler and serves people by name — somebody whose kept
+key is registered with it. It is not part of this repository; the client
+side of it is (§10), and `introduction/introtest` holds a stand-in for
+tests.
+
+**Client API framing** (`jobs-build/2.0`, `jobs-admin/2.0`): each frame is a
 4-byte big-endian length + a CBOR envelope `{t: string, b: bytes}`. A
 reply may be up to 128 MiB, decoded with array/map limits equal to that
 (an array has no more elements than its frame has bytes); a request — what
@@ -391,7 +538,7 @@ version) — and browsing goes through the admin `refs` pages above. The
 registry resolves K→F with two lookups and walks the admin pages for its
 tag list.
 
-**The NATS tunnel** (`jobs-runner-nats/3.0`, `natsiroh/`): the runner's
+**The NATS tunnel** (`jobs-runner-nats/5.0`, `natsiroh/`): the runner's
 stock NATS client is given a custom dialer that opens an iroh stream and
 returns it as a `net.Conn`; the server side proxies each accepted stream to
 an in-process connection of the embedded NATS server. One wrinkle: a QUIC
@@ -627,13 +774,57 @@ everywhere, so caches join across machines by construction.
   listed — and either memo-hits `test-passed:<KT>` or runs the test and
   records it. Prints the test identity F and the run identity KT.
 
+**The kept key.** One ed25519 key a machine's user, in `client.key` in the
+client's data directory (`--data-dir`, `JOBS_DATA_DIR`, else
+`$XDG_DATA_HOME/jobs-iroh`, else `~/.local/share/jobs-iroh`): 64 hex
+characters of the seed and a line feed, mode 0600. It is made at first use,
+by whichever command needs it first — written under a temporary name and
+hard-linked into place, so that commands starting at once end with one key
+— and a file that is there but holds no key is an error, never replaced
+(`introduction.LoadOrCreateKey`). `jobs-client key` prints the key's
+endpoint ID (64 lower-case hex characters and a newline, nothing else on
+stdout): what a person registers with a gateway. Every remote command
+loads the key once and introduces each of its connections with it (§5) —
+the store's control connection, every shard, the API. `watch`, `logs`,
+`status`, `diagnose`, `delete`, `retry`, `admin` and `tui` have `--data-dir`
+for the key alone: they open no store and take no store lock.
+
+A server that refuses this client ends the command with `jobs-client: the
+server refused this client: <reason>` — the server's reason verbatim,
+wherever in the error chain it is — and nothing tries again: not a sharded
+transfer's single-channel retry, not the TUI's two-second poll, not the
+build view's watch and log retries. A server of another release does not
+serve the ALPN at all; the dial then says `… the server does not speak
+jobs-admin/2.0: it is of another release of jobs-iroh than this client
+(0.36 and before speak the 1.0 protocols), or no jobs server: …` before
+the raw TLS line.
+
+**At a gateway** (the welcome byte `0x02`) the one client behaves as
+follows; at a jobs-server none of this applies:
+
+| Command | At a gateway |
+|---|---|
+| `remote-build`, `remote-test`, `watch`, `logs` | work |
+| `status`, `diagnose`, `delete`, `retry`, `admin stats\|fleet\|requests\|refs\|gc\|pin\|unpin`, `tui` | say so themselves and send nothing but their introduction: `jobs-client: <command> is not served by a gateway` (exit 1); `tui` asks before it takes the screen |
+| the `jobs-client diagnose …` hint after a failed `remote-build`, `remote-test` or `watch` | not printed |
+| `jobs-registry` | not served (§10.1) |
+
+A gateway serves `submit`, `watch`, `logs` and `cancel` on both API ALPNs,
+and on `jobs-amber-admin/2.0` a push to `client-push/<id>`, pulls and
+`TAttach`; it names no data ports and no data endpoints, so the extra
+connections of a sharded transfer land on its one endpoint, each
+introduced. Replies may carry fields this client does not know and leave
+out optional ones.
+
 **Remote builds** (`remote-build`): ingest the source tree locally → push it
-under a client scratch ref over `jobs-amber-admin/1.0` → submit the
-canonical definition over `jobs-build/1.0` (remote F equals local F by
+under a client scratch ref over `jobs-amber-admin/2.0` → submit the
+canonical definition over `jobs-build/2.0` (remote F equals local F by
 construction) → watch to terminal, rendering an in-place TTY progress block
 (`NO_COLOR`-aware; falls back to append-only lines without a TTY) with the
 running steps' build output streaming alongside by default (`--no-logs` opts
-out) → on success, pull the output and its runtime closure home. SIGINT
+out; a server may send a snapshot only when something changed, so a running
+node's time counts on by the client's own clock between snapshots) → on
+success, pull the output and its runtime closure home. SIGINT
 sends a cancel frame and exits 130; a second signal kills. `watch`
 re-attaches to a running request; `logs --follow` streams one node's output.
 `remote-test` is the same flow for a test definition: on `done` it pulls
@@ -703,6 +894,17 @@ one `sendfile`. Multi-range blob requests are answered whole, which bounds
 a request to one pass over the content (and keeps the generator off
 `ServeContent`'s unjoined goroutine).
 
+The registry is a client of the server like any other: it keeps a key of its
+own (`client.key` in its data directory) and introduces both of its dials
+with it — the store, and the admin dial of the tag list. A gateway does not
+serve a registry (it needs the admin refs API and pins). **At start it
+dials the store once, for at most 10 seconds**: at a gateway it exits with
+`jobs-registry is not served by a gateway`, at a server that refuses its
+key with `the server refused this registry: <reason>`; no answer is not an
+answer — it starts as ever and serves what its store has, offline. When a
+later dial meets a gateway or a refusal, that request is answered 503 with
+the same sentence, which is logged, and nothing is sent on the connection.
+
 The disk story is now lopsided: `--cache-ttl` expires only manifests and
 configs, a few KB per image, while the store and the per-image records —
 neither of which is ever reclaimed — hold everything that matters. The
@@ -715,7 +917,15 @@ reclamation is deleting the data dir.
 Whoever knows the server's endpoint ID may connect to any ALPN — the
 deployment model is a LAN, tailnet, or otherwise access-controlled network,
 with the iroh endpoint key as transport identity and QUIC providing
-encryption and authentication of *that key*. The ref gate protects against
+encryption and authentication of *that key*. The introduction (§5) does not
+change that at a jobs-server: it verifies each client connection's
+introduction — a client that sends none, or one made for another server or
+connection, speaks another protocol and is closed — and then serves whoever
+comes. It keeps no list of keys and registers none; the kept key gives its
+log a name for a client, not the server a reason to refuse one. Serving by
+key is a gateway's business: there a person is whoever's kept key is
+registered. The kept key signs and binds nothing — every endpoint of a
+client has a fresh key — so it is never a transport identity. The ref gate protects against
 accidents, not malice: a runner could bypass it by writing refs directly
 through the open store ALPN. Accepted for v1; the known follow-ups are
 per-ALPN endpoint allowlists, a name-filter hook on the runner store ALPN,
@@ -734,18 +944,20 @@ digests give pull clients end-to-end integrity below the manifest.
 
 | Package | What it is |
 |---|---|
-| `amber/` | the store seam (§4) — pinned chunk params live here |
-| `amberclient/` | importable store-sync client (§4) |
+| `amber/` | the store seam (§4) — pinned chunk params, the store's lock, the 0.36 refusal live here |
+| `amberclient/` | importable store-sync client (§4); introduces every connection when given a key (§5) |
+| `introduction/` | the client's kept key and the introduction (§5): frame, verification, `Send`/`Read`/`Accept`, close codes, the key file |
+| `introduction/introtest` | test support only: a stand-in gateway on loopback, a log capture |
 | `natsiroh/` | the NATS-over-iroh tunnel (§5) |
 | `wire/` | frozen scheduler wire contracts: node grammar, phases, Job/Result/FailureRecord CBOR, class ladder, NATS names |
 | `api/` | frozen client API frames for the build/admin ALPNs (§5) |
 | `events/` | build-event schema + output writer + sink seam (§9) |
 | `sched/` | the scheduler (§6): node graph, unfold, ref gate, folds, retries, failure records |
-| `serve/` | jobs-server composition (§1): router × 5 ALPNs, embedded NATS + store, API handlers, seeding |
+| `serve/` | jobs-server composition (§1): router × 5 ALPNs (client ones behind the introduction), embedded NATS + store, API handlers, seeding, the data-format marker |
 | `runnerd/` | the runner daemon (§8.2) |
 | `runner/` | stage drivers, sandbox executors, local pipeline, develop/run/image |
 | `registryd/` | the OCI registry daemon (§10.1): Distribution API, on-demand sync, layers streamed from the CAS, manifest/config blob cache + sweep |
-| `clientcli/` | jobs-client commands (§10), store flock, TTY progress |
+| `clientcli/` | jobs-client commands (§10), kept key, store flock, TTY progress |
 | `tui/` | the admin TUI (§9) |
 | `builddef/`, `importdef/` | definition types + canonical identity (§2) |
 | `recipe/` | Starlark recipe evaluation (§3.1) |
