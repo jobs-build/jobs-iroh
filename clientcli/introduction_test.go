@@ -606,3 +606,53 @@ func cliContext(app *cli.App, server string) *cli.Context {
 	fs.String("server", server, "")
 	return cli.NewContext(app, fs, nil)
 }
+
+// A client data directory of 0.36: the store there is a cache, but it is
+// the person's to remove — every command that opens it says the one line,
+// and leaves the directory as it was. The key commands, which open no
+// store, still work, and the kept key is not among what to remove.
+func TestClientRefusesOldStore(t *testing.T) {
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	for _, p := range []string{"store/refs/MANIFEST-000001", "store/packstore/x", "cache/trees/abc/f", "refaccess.cbor"} {
+		full := filepath.Join(dataDir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "BUILD.jobs"), []byte("# recipe\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"gc", "--data-dir", dataDir},
+		{"build", "--data-dir", dataDir, "--source", srcDir},
+		{"remote-build", "--data-dir", dataDir, "--source", srcDir, "--server", strings.Repeat("ab", 32), "--addr", "[::1]:1"},
+	} {
+		_, _, err := runCLI(ctx, args...)
+		if !errors.Is(err, amber.ErrOldStore) {
+			t.Fatalf("%s on a 0.36 data directory: %v, want amber.ErrOldStore", args[0], err)
+		}
+		line := ErrorLine(err)
+		for _, want := range []string{"error: " + dataDir, "jobs-client", "0.36", "store/", "cache/", "refaccess.cbor"} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s: the line does not hold %q: %s", args[0], want, line)
+			}
+		}
+		if strings.Contains(line, "client.key") || strings.Contains(line, "\n") {
+			t.Errorf("%s: %q", args[0], line)
+		}
+		if _, err := os.Stat(filepath.Join(dataDir, "store", "lock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s wrote into the old store: %v", args[0], err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dataDir, "store/refs/MANIFEST-000001")); err != nil || string(b) != "old" {
+			t.Fatalf("%s touched the old store: %q, %v", args[0], b, err)
+		}
+	}
+	if out, _, err := runCLI(ctx, "key", "--data-dir", dataDir); err != nil || len(out) != 65 {
+		t.Fatalf("key on a 0.36 data directory: %q, %v", out, err)
+	}
+}

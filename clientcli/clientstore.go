@@ -63,6 +63,11 @@ func openClientStore(dataDir string, mode lockMode) (*clientStore, error) {
 		dataDir = abs
 	}
 	cacheDir := filepath.Join(dataDir, "cache")
+	// A data directory of 0.36 is refused before anything is written to it
+	// (the cache dir and the lock file included).
+	if testStore == nil && amber.IsOldStore(filepath.Join(dataDir, "store")) {
+		return nil, amber.OldDataError("jobs-client", dataDir, clientOldDataPaths...)
+	}
 	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cache dir: %w", err)
 	}
