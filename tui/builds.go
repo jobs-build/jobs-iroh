@@ -84,18 +84,18 @@ func (m buildsModel) update(msg tea.Msg) (buildsModel, tea.Cmd) {
 
 	case tickMsg:
 		// The tick is the poll (list) and the stream retry loop (detail/
-		// logs). Server-answered errors (not-found etc.) are terminal —
-		// only transport failures retry.
+		// logs). Server-answered errors (not-found etc.) and a refusal
+		// of this client are terminal — only transport failures retry.
 		if m.mode == modeList {
 			return m, fetchRequestsCmd(m.c)
 		}
 		var cmds []tea.Cmd
-		if m.watchErr != nil && !m.watchPending && !isServerError(m.watchErr) {
+		if m.watchErr != nil && !m.watchPending && !isFinal(m.watchErr) {
 			m.watchSeq++
 			m.watchPending = true
 			cmds = append(cmds, startWatchCmd(m.c, m.watchSeq, m.reqID))
 		}
-		if m.mode == modeLogs && m.logErr != nil && !m.logPending && !isServerError(m.logErr) {
+		if m.mode == modeLogs && m.logErr != nil && !m.logPending && !isFinal(m.logErr) {
 			m.logSeq++
 			m.logPending = true
 			cmds = append(cmds, startLogsCmd(m.c, m.logSeq, m.logNode))

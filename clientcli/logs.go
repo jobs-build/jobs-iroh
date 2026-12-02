@@ -21,7 +21,7 @@ func logsCmd() *cli.Command {
 		Action: func(c *cli.Context) error {
 			ctx, stop := signalCtx(c.Context)
 			defer stop()
-			bc, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnBuild)
+			bc, err := dialCmd(ctx, c, alpnBuild)
 			if err != nil {
 				return err
 			}

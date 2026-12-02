@@ -1,4 +1,4 @@
-// Package tui is the jobs-client admin TUI over the jobs-admin/1.0 ALPN:
+// Package tui is the jobs-client admin TUI over the jobs-admin/2.0 ALPN:
 // live build requests (with per-build snapshot watch, node logs, cancel and
 // delete), the runner fleet, server stats, and a prefix-filterable ref
 // browser. One bubbletea program: a root router model over one model per
@@ -17,50 +17,77 @@ import (
 
 	"github.com/fxamacker/cbor/v2"
 	"github.com/tmc/go-iroh/iroh"
+	irohkey "github.com/tmc/go-iroh/key"
 
 	"github.com/jobs-build/jobs-iroh/amberclient"
 	"github.com/jobs-build/jobs-iroh/api"
+	"github.com/jobs-build/jobs-iroh/introduction"
 )
 
 // alpnAdmin is the server's admin ALPN (frozen contract — serve/ mounts it).
 // A local constant like clientcli's, so the TUI does not import the server
 // composition for the name. The admin ALPN serves the whole build surface
 // too (watch/logs/cancel), so one connection carries every view.
-const alpnAdmin = "jobs-admin/1.0"
+const alpnAdmin = "jobs-admin/2.0"
+
+// ErrGateway is what the admin TUI gives when the server it was pointed at
+// turns out to be a gateway: a gateway serves a client's own requests only,
+// none of the views here. Nothing but the introduction was sent.
+var ErrGateway = errors.New("tui is not served by a gateway")
 
 // client is the TUI's one connection to the server's admin ALPN: lazy dial,
 // one stream per request (the api contract; concurrent streams are safe),
 // and drop-on-transport-error so the next call redials. It is clientcli's
-// apiConn plumbing with reconnect folded in.
+// apiConn plumbing with reconnect folded in. Every dial and redial is
+// introduced with the client's kept key.
 type client struct {
 	server string
 	addrs  []string
+	key    irohkey.SecretKey
 
 	// mu also serializes dialing: concurrent cmds needing the connection
 	// queue behind the first dialer instead of racing N dials.
 	mu   sync.Mutex
 	conn *iroh.Conn
 	ep   *iroh.Endpoint
+	// final is sticky: the server refused this client, or is a gateway.
+	// Neither changes by asking again, so no further dial is made — the
+	// two-second poll would otherwise knock every two seconds.
+	final error
 }
 
-func newClient(server string, addrs []string) *client {
-	return &client{server: server, addrs: addrs}
+func newClient(server string, addrs []string, key irohkey.SecretKey) *client {
+	return &client{server: server, addrs: addrs, key: key}
 }
 
-// connect returns the live connection, dialing if there is none.
+// connect returns the live connection, dialing (and introducing) if there
+// is none.
 func (c *client) connect(ctx context.Context) (*iroh.Conn, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.conn != nil {
 		return c.conn, nil
 	}
-	conn, ep, err := amberclient.DialConn(ctx, amberclient.Options{
+	if c.final != nil {
+		return nil, c.final
+	}
+	conn, ep, kind, err := amberclient.DialConnKind(ctx, amberclient.Options{
 		EndpointID: c.server,
 		Addrs:      c.addrs,
 		ALPN:       alpnAdmin,
+		Key:        c.key,
 	})
 	if err != nil {
+		if isRefusal(err) {
+			c.final = err
+		}
 		return nil, err
+	}
+	if kind == introduction.Gateway {
+		_ = conn.Close()
+		_ = ep.Shutdown(context.Background())
+		c.final = ErrGateway
+		return nil, ErrGateway
 	}
 	c.conn, c.ep = conn, ep
 	return conn, nil
@@ -148,6 +175,28 @@ func (c *client) call(ctx context.Context, t string, body any, wantType string, 
 func isServerError(err error) bool {
 	var se *api.ServerError
 	return errors.As(err, &se)
+}
+
+// isRefusal reports whether err is (or wraps) a server's refusal of this
+// client: the connection closed with one of the introduction's close codes
+// and a reason for the person.
+func isRefusal(err error) bool {
+	_, ok := introduction.AsRefusal(err)
+	return ok
+}
+
+// isFinal reports whether asking again cannot help: the server answered
+// with an error, refused this client, or is a gateway. The retry loops (the
+// two-second poll, the build view's watch and log retries) stop on these
+// and only on these — a transport failure is retried.
+func isFinal(err error) bool {
+	return isServerError(err) || isRefusal(err) || errors.Is(err, ErrGateway)
+}
+
+// isUnwelcome reports the two ends that close the whole TUI rather than
+// one stream: a refusal and a gateway.
+func isUnwelcome(err error) bool {
+	return err != nil && (isRefusal(err) || errors.Is(err, ErrGateway))
 }
 
 // decodeReply maps a reply frame onto the expected type, surfacing server

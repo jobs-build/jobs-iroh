@@ -51,7 +51,11 @@ func TestBuildStreamsAgainstServer(t *testing.T) {
 		t.Fatal("server not ready")
 	}
 
-	bc, err := dialAPI(ctx, srv.Endpoint.ID().String(), []string{srv.Endpoint.LocalAddr().String()}, alpnBuild)
+	key, err := loadClientKey(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc, err := dialAPI(ctx, srv.Endpoint.ID().String(), []string{srv.Endpoint.LocalAddr().String()}, alpnBuild, key)
 	if err != nil {
 		t.Fatal(err)
 	}

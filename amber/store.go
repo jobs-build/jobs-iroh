@@ -145,11 +145,14 @@ func lockStore(dir string) (*os.File, error) {
 // Close closes both halves (objects, then refs), then releases the store's
 // lock, and joins their errors.
 func (s *Store) Close() error {
+	// The lock goes LAST: another process may take the store the moment it
+	// is released, and must find both halves closed.
+	oerr, rerr := s.objects.Close(), s.refs.Close()
 	lerr := s.lock.Close()
 	if errors.Is(lerr, os.ErrClosed) {
 		lerr = nil // a second Close: the lock went with the first
 	}
-	return errors.Join(s.objects.Close(), s.refs.Close(), lerr)
+	return errors.Join(oerr, rerr, lerr)
 }
 
 // Get returns the object bytes stored under k. The returned slice is

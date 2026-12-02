@@ -70,6 +70,7 @@ func TestPoolReuseAcrossPullsE2E(t *testing.T) {
 		ALPN:       serve.ALPNAmberAdmin,
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
 		Conns:      4,
+		Key:        testKey(t),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +182,7 @@ func TestParkedShardsPullSingleChannelE2E(t *testing.T) {
 		ALPN:       serve.ALPNAmberAdmin,
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
 		Conns:      4,
+		Key:        testKey(t),
 	})
 	if err != nil {
 		t.Fatal(err)

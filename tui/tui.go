@@ -8,24 +8,67 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	irohkey "github.com/tmc/go-iroh/key"
 )
 
 // Config selects the server the TUI observes.
 type Config struct {
 	Server string   // endpoint ID of the jobs-server
 	Addrs  []string // optional direct addresses (skips discovery/relays)
+	// Key is the client's kept key: every dial and redial is introduced
+	// with it (introduction.LoadOrCreateKey).
+	Key irohkey.SecretKey
 }
 
-// Run drives the admin TUI until quit or ctx cancellation.
+// Run drives the admin TUI until quit or ctx cancellation. A server that
+// refuses this client, or a gateway (ErrGateway), ends it with that error —
+// asked BEFORE the TUI takes the screen, so the answer stays on the
+// terminal; a server that merely cannot be reached does not: the TUI starts
+// and its poll keeps trying, as it does when a server goes away later.
 func Run(ctx context.Context, cfg Config) error {
-	c := newClient(cfg.Server, cfg.Addrs)
+	c := newClient(cfg.Server, cfg.Addrs, cfg.Key)
 	defer c.close()
+	pctx, cancel := context.WithTimeout(ctx, callTimeout)
+	_, err := c.connect(pctx)
+	cancel()
+	if isUnwelcome(err) {
+		return err
+	}
 	p := tea.NewProgram(newRoot(c, cfg.Server), tea.WithAltScreen(), tea.WithContext(ctx))
-	_, err := p.Run()
+	res, err := p.Run()
+	if rm, ok := res.(rootModel); ok && rm.fatal != nil {
+		return rm.fatal
+	}
 	if err == tea.ErrProgramKilled && ctx.Err() != nil {
 		return nil // Ctrl-C via signal context is a normal exit
 	}
 	return err
+}
+
+// unwelcome returns the error of a message that ends the whole TUI: the
+// server refused this client, or is a gateway. Every exchange can meet it
+// (the poll redials after a lost connection), so the root looks at each
+// message before routing it.
+func unwelcome(msg tea.Msg) error {
+	var err error
+	switch msg := msg.(type) {
+	case netErrMsg:
+		err = msg.err
+	case actionDoneMsg:
+		err = msg.err
+	case watchFailedMsg:
+		err = msg.err
+	case logFailedMsg:
+		err = msg.err
+	case watchEventMsg:
+		err = msg.ev.err
+	case logEventMsg:
+		err = msg.ev.err
+	}
+	if isUnwelcome(err) {
+		return err
+	}
+	return nil
 }
 
 // tab indices (also the 1-4 jump keys).
@@ -55,6 +98,7 @@ type rootModel struct {
 	netErr        error  // last failed exchange (nil when healthy)
 	netErrOp      string // which exchange failed
 	flash         string // transient action feedback (cancel/delete)
+	fatal         error  // refused, or a gateway: Run returns it (no retry)
 }
 
 func newRoot(c *client, server string) rootModel {
@@ -87,6 +131,10 @@ func (m rootModel) captures() bool {
 }
 
 func (m rootModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if err := unwelcome(msg); err != nil {
+		m.fatal = err
+		return m, tea.Quit
+	}
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height

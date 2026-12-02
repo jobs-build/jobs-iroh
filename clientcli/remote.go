@@ -216,10 +216,18 @@ func (cfg *remoteConfig) run(c *cli.Context) error {
 		return err
 	}
 
+	// The kept key, loaded once: every connection of this command — the
+	// store's control connection, each of its shards, the API — is
+	// introduced with it.
+	key, err := loadClientKey(cfg.dataDir)
+	if err != nil {
+		return err
+	}
+
 	// max(1, …): an explicit --conns 0 means "off", never the library's
 	// 0-means-default (which would silently shard 4-way).
 	ac, err := amberclient.Dial(ctx, amberclient.Options{
-		EndpointID: cfg.server, Addrs: addrs, ALPN: alpnAmberAdmin, Conns: max(1, cfg.conns),
+		EndpointID: cfg.server, Addrs: addrs, ALPN: alpnAmberAdmin, Conns: max(1, cfg.conns), Key: key,
 	})
 	if err != nil {
 		return err
@@ -239,7 +247,7 @@ func (cfg *remoteConfig) run(c *cli.Context) error {
 		return err
 	}
 
-	bc, err := dialAPI(ctx, cfg.server, addrs, alpnBuild)
+	bc, err := dialAPI(ctx, cfg.server, addrs, alpnBuild, key)
 	if err != nil {
 		return err
 	}
@@ -313,7 +321,7 @@ func (cfg *remoteConfig) run(c *cli.Context) error {
 	case "failed":
 		printFailureLogs(ctx, bc, final, ew, tracker.streamedNodes())
 		fmt.Fprintf(ew, "re-attach: jobs-client watch --server %s --request-id %s\n", cfg.server, sub.RequestID)
-		fmt.Fprintf(ew, "full failure report (all attempts, durable): jobs-client diagnose --server %s --request %s\n", cfg.server, sub.RequestID)
+		diagnoseHint(ew, bc.gateway, cfg.server, sub.RequestID)
 		if s := failureSummary(final); s != "" {
 			return cli.Exit(cfg.what()+" FAILED: "+s, 1)
 		}
@@ -337,7 +345,7 @@ func (cfg *remoteConfig) finishTUI(ctx context.Context, c *cli.Context, out tui.
 		return cfg.pullHome(ctx, c, ac, cs, k, lv)
 	case out.HaveFinal && out.Final.Phase == "failed":
 		fmt.Fprintf(ew, "re-attach: jobs-client watch --server %s --request-id %s\n", cfg.server, requestID)
-		fmt.Fprintf(ew, "full failure report (all attempts, durable): jobs-client diagnose --server %s --request %s\n", cfg.server, requestID)
+		diagnoseHint(ew, ac.Gateway(), cfg.server, requestID)
 		if s := failureSummary(out.Final); s != "" {
 			return cli.Exit(cfg.what()+" FAILED: "+s, 1)
 		}
@@ -455,7 +463,8 @@ func (cfg *remoteConfig) pullTestHome(ctx context.Context, c *cli.Context, ac *a
 // streamWatch opens a watch stream and renders coalesced snapshots through
 // the live view until the terminal snapshot, which it returns after
 // collapsing the block to a one-line verdict. A TTY gets the in-place block
-// (counts header, running rows with server-computed elapsed, failure rows);
+// (counts header, running rows with the server-computed elapsed counted on
+// by the client's clock since the snapshot arrived, failure rows);
 // a non-TTY gets one change-line per snapshot delta. A non-nil tracker
 // follows each snapshot's running nodes' output alongside.
 func streamWatch(ctx context.Context, bc *apiConn, requestID string, lv *liveView, tracker *logTracker) (api.Snapshot, error) {
@@ -477,6 +486,7 @@ func streamWatch(ctx context.Context, bc *apiConn, requestID string, lv *liveVie
 	// so the refresher can never resurrect a collapsed block.
 	var mu sync.Mutex
 	var lastSnap api.Snapshot
+	var lastAt time.Time // when lastSnap arrived: running nodes' times count on from it
 	var blockSnap bool
 	defer func() { mu.Lock(); blockSnap = false; mu.Unlock() }() // before the Collapse defers (LIFO)
 	if lv.IsTTY() {
@@ -492,7 +502,7 @@ func streamWatch(ctx context.Context, bc *apiConn, requestID string, lv *liveVie
 				case <-t.C:
 					mu.Lock()
 					if blockSnap {
-						lv.Update(snapshotBlock(lastSnap, time.Since(start)))
+						lv.Update(snapshotBlock(lastSnap, time.Since(start), time.Since(lastAt)))
 					}
 					mu.Unlock()
 				}
@@ -516,8 +526,8 @@ func streamWatch(ctx context.Context, bc *apiConn, requestID string, lv *liveVie
 		tracker.sync(snap)
 		if lv.IsTTY() {
 			mu.Lock()
-			lastSnap, blockSnap = snap, !snap.Terminal
-			lv.Update(snapshotBlock(snap, time.Since(start)))
+			lastSnap, lastAt, blockSnap = snap, time.Now(), !snap.Terminal
+			lv.Update(snapshotBlock(snap, time.Since(start), 0))
 			mu.Unlock()
 		} else if line := snapshotChangeLine(snap); line != last {
 			lv.Println(line)

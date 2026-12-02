@@ -2,7 +2,7 @@
 // protocol — the dial/push/pull/refs orchestration that upstream lives only
 // in amber-store-iroh's cmd/amber mains, lifted into a library so jobs-iroh
 // components can sync stores over any of the server's amber ALPNs
-// (jobs-runner-amber/1.0, jobs-amber-admin/1.0). The wire protocol itself
+// (jobs-runner-amber/2.0, jobs-amber-admin/2.0). The wire protocol itself
 // lives in the amberiroh package.
 //
 // Transfers are sharded: with Conns > 1 (DefaultConns is 4) each push and
@@ -41,6 +41,7 @@ import (
 	"github.com/tmc/go-iroh/netaddr"
 
 	"github.com/jobs-build/jobs-iroh/amber"
+	"github.com/jobs-build/jobs-iroh/introduction"
 )
 
 // ErrRefNotFound is returned (errors.Is-able) by Pull when the server does
@@ -76,6 +77,14 @@ type Options struct {
 	// values are clamped to [Conns, 17]. At rest the pool shrinks back to
 	// Conns total.
 	PoolMax int
+	// Key is the client's kept key (introduction.LoadOrCreateKey). When
+	// set, every connection — the control connection and each shard — is
+	// introduced with it on its first stream, as the client ALPNs ask
+	// (jobs-amber-admin/2.0, and jobs-build/2.0 and jobs-admin/2.0 through
+	// DialConn). The key binds no endpoint: endpoints keep fresh keys. The
+	// zero key sends no introduction: the runner's ALPNs, and a stock
+	// amber-serve.
+	Key irohkey.SecretKey
 	// Logger receives client logs; nil means slog.Default().
 	Logger *slog.Logger
 }
@@ -154,6 +163,11 @@ type Client struct {
 	cands    []netaddr.TransportAddr
 	bindAddr netip.AddrPort
 	conns    int
+	// key is the kept key every connection of this client is introduced
+	// with (zero: none are), kind what the control connection's
+	// introduction reached.
+	key  irohkey.SecretKey
+	kind introduction.Kind
 	// punchDials records that the control dial went through discovery —
 	// shard endpoints then bind the same relay/net-report stack so their
 	// relay-won connections punch to direct. Direct-addr dials stay bare.
@@ -314,14 +328,20 @@ func (c *Client) retrySingle(ctx context.Context, op, name string, err error) bo
 	if errors.Is(err, ErrRefNotFound) || ctx.Err() != nil {
 		return false
 	}
+	// A server that refused this client closed the connection for good:
+	// the retry would only bury the reason under a second error.
+	if _, refused := introduction.AsRefusal(err); refused {
+		return false
+	}
 	c.demote(fmt.Sprintf("sharded %s %q failed: %v", op, name, err))
 	return true
 }
 
 // Dial connects to the amber server described by o: direct addresses when
-// given, discovery otherwise, always with an ephemeral client identity
-// (access is open at this trust level; transport identity is the server's
-// endpoint key). All candidate addresses are dialed concurrently and the
+// given, discovery otherwise, always from an endpoint with a fresh key. With
+// o.Key the connection is introduced with the client's kept key before it
+// is used (see package introduction); a refusal is an error
+// introduction.AsRefusal finds. All candidate addresses are dialed concurrently and the
 // first connection wins.
 func Dial(ctx context.Context, o Options) (*Client, error) {
 	log := o.Logger
@@ -344,12 +364,19 @@ func Dial(ctx context.Context, o Options) (*Client, error) {
 	conn, err := raceConnect(ctx, ep, id, alpn, cands)
 	if err != nil {
 		_ = ep.Shutdown(context.WithoutCancel(ctx))
+		return nil, connectError(id, alpn, err)
+	}
+	kind, err := introduce(ctx, conn, ep, o.Key)
+	if err != nil {
+		_ = conn.Close()
+		_ = ep.Shutdown(context.WithoutCancel(ctx))
 		return nil, fmt.Errorf("amberclient: connect %s: %w", id, err)
 	}
-	log.Debug("amberclient connected", "endpoint", id.String(), "alpn", alpn)
+	log.Debug("amberclient connected", "endpoint", id.String(), "alpn", alpn, "kind", kind.String())
 	c := &Client{
 		conn: conn, ep: ep, log: log,
 		id: id, alpn: alpn, cands: cands, bindAddr: o.BindAddr,
+		key: o.Key, kind: kind,
 		conns:      clampConns(o.Conns),
 		punchDials: len(o.Addrs) == 0,
 		dialedAt:   time.Now(),
@@ -357,6 +384,11 @@ func Dial(ctx context.Context, o Options) (*Client, error) {
 	c.pool = newShardPool(c.dialShard, log, c.conns-1, clampPoolMax(o.PoolMax, c.conns)-1, poolIdleTTL)
 	return c, nil
 }
+
+// Gateway reports whether the introduction reached a gateway rather than a
+// jobs-server: a gateway serves a client's own pushes and pulls only. It is
+// false for a client dialed without a key.
+func (c *Client) Gateway() bool { return c.kind == introduction.Gateway }
 
 // Close tears down the shard pool, the control connection and the client
 // endpoint.

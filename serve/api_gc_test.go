@@ -104,6 +104,12 @@ func TestAdminGCHaltedOnUnreadableSnapshot(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "refaccess.cbor"), []byte("not a snapshot"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A data directory of THIS release whose snapshot is damaged: without
+	// the format marker a refaccess.cbor is data of 0.36 and the server
+	// would not start at all (format.go).
+	if err := os.WriteFile(filepath.Join(dir, formatFile), []byte(dataFormat+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	srv, _, dial := startGCServerIn(t, ctx, dir)
 	conn := dial(ALPNAdmin)
 	k, err := srv.Store.IngestFile(ctx, []byte("halted fixture"))

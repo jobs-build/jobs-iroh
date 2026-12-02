@@ -30,6 +30,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	irohkey "github.com/tmc/go-iroh/key"
 
 	"github.com/jobs-build/jobs-iroh/amber"
 	"github.com/jobs-build/jobs-iroh/amberclient"
@@ -147,13 +148,24 @@ func fixtureStore(t *testing.T) *amber.Store {
 	return st
 }
 
+// testKey is a client's kept key for a test's own dials of a client ALPN.
+func testKey(t *testing.T) irohkey.SecretKey {
+	t.Helper()
+	sk, err := irohkey.GenerateSecretKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sk
+}
+
 func dialAmber(t *testing.T, ctx context.Context, srv *serve.Server) *amberclient.Client {
 	t.Helper()
 	c, err := amberclient.Dial(ctx, amberclient.Options{
 		EndpointID: srv.Endpoint.ID().String(),
 		Addrs:      []string{srv.Endpoint.LocalAddr().String()},
-		ALPN:       "jobs-amber-admin/1.0",
+		ALPN:       "jobs-amber-admin/2.0",
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
+		Key:        testKey(t),
 	})
 	if err != nil {
 		t.Fatalf("dial amber: %v", err)
@@ -162,7 +174,7 @@ func dialAmber(t *testing.T, ctx context.Context, srv *serve.Server) *amberclien
 	return c
 }
 
-// adminRefs browses srv's refs by prefix over the jobs-admin/1.0 ALPN — the
+// adminRefs browses srv's refs by prefix over the jobs-admin/2.0 ALPN — the
 // same frame protocol jobs-client's `admin refs` uses, dialed directly here
 // since clientcli's apiConn helpers are unexported.
 func adminRefs(t *testing.T, ctx context.Context, srv *serve.Server, prefix string) []api.RefInfo {
@@ -170,8 +182,9 @@ func adminRefs(t *testing.T, ctx context.Context, srv *serve.Server, prefix stri
 	conn, ep, err := amberclient.DialConn(ctx, amberclient.Options{
 		EndpointID: srv.Endpoint.ID().String(),
 		Addrs:      []string{srv.Endpoint.LocalAddr().String()},
-		ALPN:       "jobs-admin/1.0",
+		ALPN:       "jobs-admin/2.0",
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
+		Key:        testKey(t),
 	})
 	if err != nil {
 		t.Fatalf("dial admin: %v", err)

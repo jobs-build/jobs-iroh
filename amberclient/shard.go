@@ -63,7 +63,18 @@ const (
 // direct while pooled, exactly like the control connection did. A
 // direct-addr client (Options.Addrs) stays bare, mirroring the control
 // dial's own direct branch. Without records, the legacy path runs:
-// dedicated ports under the server identity, then the control candidates.
+// dedicated ports under the server identity, then the control candidates
+// (that last one is also the whole path at a gateway, which names no data
+// ports and no data endpoints and takes the extra connections on its one
+// endpoint).
+//
+// EVERY shard connection is introduced with the client's kept key before
+// it is handed out, on each of the three paths, for the endpoint it
+// reached: the data endpoint's own ID on the record path, the server's on
+// the other two. The introduction's round trip is part of the dial, under
+// the dial's context — a shard that does not get through it in time is
+// closed, never pooled, never attached.
+//
 // The returned teardown closes the connection AND its endpoint; the
 // returned identity keys the pool entry.
 func (c *Client) dialShard(ctx context.Context, i int, ports []uint16, eps []amberiroh.DataEndpointRec) (shardConn, func(), irohkey.EndpointID, error) {
@@ -88,11 +99,20 @@ func (c *Client) dialShard(ctx context.Context, i int, ports []uint16, eps []amb
 			_ = ep.Shutdown(context.WithoutCancel(ctx))
 			return nil, nil, irohkey.EndpointID{}, err
 		}
+		if err := c.introduceShard(ctx, conn, ep); err != nil {
+			return nil, nil, irohkey.EndpointID{}, err
+		}
 		c.watchShardPath(conn, id)
 		return conn, teardown(conn, ep), id, nil
 	}
 
-	var bindOpts []iroh.Option
+	// A fresh key, made here and not left to the bind: the introduction
+	// names this endpoint's ID, and the kept key binds no endpoint.
+	sk, err := irohkey.GenerateSecretKey()
+	if err != nil {
+		return nil, nil, irohkey.EndpointID{}, err
+	}
+	bindOpts := []iroh.Option{iroh.WithSecretKey(sk)}
 	if c.bindAddr.IsValid() {
 		// Same host as the pinned bind, port 0: every shard needs its own
 		// socket.
@@ -108,6 +128,9 @@ func (c *Client) dialShard(ctx context.Context, i int, ports []uint16, eps []amb
 		conn, derr := raceConnect(dctx, ep, c.id, c.alpn, cand)
 		cancel()
 		if derr == nil {
+			if err := c.introduceShard(ctx, conn, ep); err != nil {
+				return nil, nil, irohkey.EndpointID{}, err
+			}
 			c.watchShardPath(conn, c.id)
 			return conn, teardown(conn, ep), c.id, nil
 		}
@@ -117,8 +140,25 @@ func (c *Client) dialShard(ctx context.Context, i int, ports []uint16, eps []amb
 		_ = ep.Shutdown(context.WithoutCancel(ctx))
 		return nil, nil, irohkey.EndpointID{}, err
 	}
+	if err := c.introduceShard(ctx, conn, ep); err != nil {
+		return nil, nil, irohkey.EndpointID{}, err
+	}
 	c.watchShardPath(conn, c.id)
 	return conn, teardown(conn, ep), c.id, nil
+}
+
+// introduceShard introduces a shard connection just dialed from ep, for the
+// endpoint it reached (conn's remote: a data endpoint's ID, or the
+// server's). On failure the connection and its endpoint are torn down: a
+// shard that is not introduced is never used. A client dialed without a key
+// (the runner) introduces nothing.
+func (c *Client) introduceShard(ctx context.Context, conn *iroh.Conn, ep *iroh.Endpoint) error {
+	if _, err := introduce(ctx, conn, ep, c.key); err != nil {
+		_ = conn.Close()
+		_ = ep.Shutdown(context.WithoutCancel(ctx))
+		return fmt.Errorf("shard: %w", err)
+	}
+	return nil
 }
 
 // watchShardPath logs a shard connection's transport path and every later
@@ -132,9 +172,14 @@ func (c *Client) watchShardPath(conn *iroh.Conn, id irohkey.EndpointID) {
 	})
 }
 
-// bindShardEndpoint binds one record-authenticated shard's endpoint.
+// bindShardEndpoint binds one record-authenticated shard's endpoint, with
+// a fresh key like every endpoint of a client (see bindAndResolve).
 func (c *Client) bindShardEndpoint(ctx context.Context) (*iroh.Endpoint, error) {
-	var opts []iroh.Option
+	sk, err := irohkey.GenerateSecretKey()
+	if err != nil {
+		return nil, err
+	}
+	opts := []iroh.Option{iroh.WithSecretKey(sk)}
 	if c.bindAddr.IsValid() {
 		opts = append(opts, iroh.WithBindAddr(netip.AddrPortFrom(c.bindAddr.Addr(), 0)))
 	}

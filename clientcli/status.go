@@ -23,7 +23,7 @@ func statusCmd() *cli.Command {
 		Action: func(c *cli.Context) error {
 			ctx, stop := signalCtx(c.Context)
 			defer stop()
-			ac, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnAdmin)
+			ac, err := dialServerOnly(ctx, c, "status")
 			if err != nil {
 				return err
 			}

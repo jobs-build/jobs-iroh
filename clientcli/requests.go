@@ -27,7 +27,7 @@ func deleteCmd() *cli.Command {
 		Usage: "cancel and forget build/test requests, releasing what they held (a failed node is held failed while any request wants it)",
 		Flags: requestSelectFlags(),
 		Action: func(c *cli.Context) error {
-			return forRequests(c, "deleted", func(ctx context.Context, ac *apiConn, id string) (string, error) {
+			return forRequests(c, "delete", "deleted", func(ctx context.Context, ac *apiConn, id string) (string, error) {
 				return "", ac.call(ctx, api.TDelete, api.CancelRequest{RequestID: id}, api.TOK, nil)
 			})
 		},
@@ -40,7 +40,7 @@ func retryCmd() *cli.Command {
 		Usage: "re-run failed build/test requests in place: their failed nodes run again with a fresh retry budget (watch re-attaches by the same ID)",
 		Flags: requestSelectFlags(),
 		Action: func(c *cli.Context) error {
-			return forRequests(c, "retried", func(ctx context.Context, ac *apiConn, id string) (string, error) {
+			return forRequests(c, "retry", "retried", func(ctx context.Context, ac *apiConn, id string) (string, error) {
 				var r api.RetryReply
 				if err := ac.call(ctx, api.TRetry, api.CancelRequest{RequestID: id}, api.TRetryReply, &r); err != nil {
 					return "", err
@@ -55,14 +55,14 @@ func retryCmd() *cli.Command {
 // every failed request with --failed) and applies op to each over one admin
 // connection, reporting per request; any failure makes the exit status 1
 // after the rest were tried.
-func forRequests(c *cli.Context, verb string, op func(context.Context, *apiConn, string) (string, error)) error {
+func forRequests(c *cli.Context, command, verb string, op func(context.Context, *apiConn, string) (string, error)) error {
 	ids := c.StringSlice("request-id")
 	if len(ids) == 0 && !c.Bool("failed") {
 		return cli.Exit("name the requests with --request-id (repeatable) or pass --failed", 2)
 	}
 	ctx, stop := signalCtx(c.Context)
 	defer stop()
-	ac, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnAdmin)
+	ac, err := dialServerOnly(ctx, c, command)
 	if err != nil {
 		return err
 	}

@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	irohkey "github.com/tmc/go-iroh/key"
+
 	"github.com/jobs-build/jobs-iroh/amber"
 	"github.com/jobs-build/jobs-iroh/amberclient"
 	"github.com/jobs-build/jobs-iroh/serve"
@@ -65,8 +67,24 @@ func startServerData(t *testing.T, ctx context.Context, dataEndpoints int) *serv
 	}
 }
 
+// keyFor is the kept key a dial of alpn introduces itself with: a client's
+// on the client ALPN, none (the zero key) on the runner's — a runner sends
+// no introduction.
+func keyFor(t *testing.T, alpn string) irohkey.SecretKey {
+	t.Helper()
+	if alpn != serve.ALPNAmberAdmin {
+		return irohkey.SecretKey{}
+	}
+	sk, err := irohkey.GenerateSecretKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sk
+}
+
 // dialClient dials the server's amber mount at alpn over its direct
-// loopback address.
+// loopback address: as a client, with a key, on the client ALPN; as a
+// runner, with none, on the runner's.
 func dialClient(t *testing.T, ctx context.Context, srv *serve.Server, alpn string) *amberclient.Client {
 	t.Helper()
 	c, err := amberclient.Dial(ctx, amberclient.Options{
@@ -74,6 +92,7 @@ func dialClient(t *testing.T, ctx context.Context, srv *serve.Server, alpn strin
 		Addrs:      []string{srv.Endpoint.LocalAddr().String()},
 		ALPN:       alpn,
 		BindAddr:   netip.AddrPortFrom(netip.IPv6Loopback(), 0),
+		Key:        keyFor(t, alpn),
 	})
 	if err != nil {
 		t.Fatalf("dial %s: %v", alpn, err)

@@ -116,12 +116,12 @@ func (r *registry) resolveF(ctx context.Context, k key.Key) (key.Key, error) {
 		return from.Key, nil
 	}
 	if !errors.Is(err, amberclient.ErrRefNotFound) {
-		return key.Key{}, fmt.Errorf("%w: look up build-from:%s: %v", errUpstream, k.String(), err)
+		return key.Key{}, fmt.Errorf("%w: look up build-from:%s: %w", errUpstream, k.String(), err)
 	}
 	if _, err := r.sync.GetRef(ctx, "build-output:"+k.String()); err == nil {
 		return k, nil
 	} else if !errors.Is(err, amberclient.ErrRefNotFound) {
-		return key.Key{}, fmt.Errorf("%w: look up build-output:%s: %v", errUpstream, k.String(), err)
+		return key.Key{}, fmt.Errorf("%w: look up build-output:%s: %w", errUpstream, k.String(), err)
 	}
 	return key.Key{}, fmt.Errorf("build %s not on jobs-server: %w", k.String(), errNotFound)
 }
@@ -167,11 +167,11 @@ func (r *registry) ensureRef(ctx context.Context, name string) (key.Key, bool, e
 		return key.Key{}, false, nil
 	}
 	if err != nil {
-		return key.Key{}, false, fmt.Errorf("%w: pull %s: %v", errUpstream, name, err)
+		return key.Key{}, false, fmt.Errorf("%w: pull %s: %w", errUpstream, name, err)
 	}
 	if r.checkComplete(root) != nil {
 		if root, err = r.sync.Pull(ctx, name); err != nil {
-			return key.Key{}, false, fmt.Errorf("%w: re-pull %s: %v", errUpstream, name, err)
+			return key.Key{}, false, fmt.Errorf("%w: re-pull %s: %w", errUpstream, name, err)
 		}
 		if cerr := r.checkComplete(root); cerr != nil {
 			return key.Key{}, false, fmt.Errorf("pull %s left store incomplete: %w", name, cerr)

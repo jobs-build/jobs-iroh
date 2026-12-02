@@ -8,7 +8,8 @@
 // jobs-iroh port of jobs' internal/jobscli with the store seam swapped
 // (methods on *amber.Store) and the signing/grant plumbing deleted — refs are
 // plain unsigned refstore records; transport identity is the server's iroh
-// endpoint key.
+// endpoint key. Every remote command introduces itself with the client's kept
+// key (client.key under --data-dir; `key` prints its ID): see introduce.go.
 package clientcli
 
 import (
@@ -52,6 +53,7 @@ func App() *cli.App {
 			adminCmd(),
 			gcCmd(),
 			tuiCmd(),
+			keyCmd(),
 		},
 	}
 }

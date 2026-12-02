@@ -10,10 +10,11 @@ import (
 
 	"github.com/jobs-build/jobs-iroh/amberclient"
 	"github.com/jobs-build/jobs-iroh/api"
+	"github.com/jobs-build/jobs-iroh/introduction"
 )
 
 // alpnAdmin is serve.ALPNAdmin, declared locally like alpnAmberAdmin.
-const alpnAdmin = "jobs-admin/1.0"
+const alpnAdmin = "jobs-admin/2.0"
 
 // eachServerRef calls fn with the name of every jobs-server ref starting
 // with prefix, in name order, through the server's paged admin `refs` API
@@ -25,12 +26,15 @@ const alpnAdmin = "jobs-admin/1.0"
 // page again: names at or before the cursor are skipped, and its reply
 // carries no More, which ends the walk.
 func (r *registry) eachServerRef(ctx context.Context, prefix string, fn func(name string) error) error {
-	conn, ep, err := amberclient.DialConn(ctx, r.adminOpts)
+	conn, ep, kind, err := amberclient.DialConnKind(ctx, r.adminOpts)
 	if err != nil {
 		return fmt.Errorf("dial admin: %w", err)
 	}
 	defer ep.Shutdown(context.Background())
 	defer conn.Close()
+	if kind == introduction.Gateway {
+		return errGateway // nothing is asked of a gateway
+	}
 	after := ""
 	for {
 		reply, err := refsPage(ctx, conn, api.RefsRequest{Prefix: prefix, After: after, Limit: api.MaxRefsPage})

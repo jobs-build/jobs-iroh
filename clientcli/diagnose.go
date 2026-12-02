@@ -40,7 +40,7 @@ func diagnoseCmd() *cli.Command {
 			}
 			ctx, stop := signalCtx(c.Context)
 			defer stop()
-			ac, err := dialAPI(ctx, c.String("server"), c.StringSlice("addr"), alpnAdmin)
+			ac, err := dialServerOnly(ctx, c, "diagnose")
 			if err != nil {
 				return err
 			}

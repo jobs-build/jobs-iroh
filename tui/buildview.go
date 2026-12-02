@@ -258,12 +258,12 @@ func (m buildView) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case bvTickMsg:
 		var cmds []tea.Cmd
-		if m.watchErr != nil && !m.watchPending && !m.terminal && !isServerError(m.watchErr) {
+		if m.watchErr != nil && !m.watchPending && !m.terminal && !isFinal(m.watchErr) {
 			var cmd tea.Cmd
 			m, cmd = m.retryWatch()
 			cmds = append(cmds, cmd)
 		}
-		if m.logErr != nil && !m.logPending && m.logNode != "" && !isServerError(m.logErr) {
+		if m.logErr != nil && !m.logPending && m.logNode != "" && !isFinal(m.logErr) {
 			m.logSeq++
 			m.logPending = true
 			cmds = append(cmds, bvLogsCmd(m.s, m.logSeq, m.logNode))
@@ -366,14 +366,15 @@ func (m buildView) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 // watchDown records a broken watch stream; the tick retries transport
-// failures, server answers (not-found: request deleted) end the view.
+// failures, server answers (not-found: request deleted) and a refusal of
+// this client end the view.
 func (m buildView) watchDown(err error) (tea.Model, tea.Cmd) {
 	m.watchErr = err
 	if m.watchCancel != nil {
 		m.watchCancel()
 		m.watchCancel = nil
 	}
-	if isServerError(err) && !m.terminal {
+	if isFinal(err) && !m.terminal {
 		m.fatal = err
 		return m, tea.Quit
 	}
