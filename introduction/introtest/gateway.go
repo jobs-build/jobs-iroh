@@ -64,6 +64,9 @@ type Gateway struct {
 	clients []irohkey.EndpointID // the kept key of every introduction taken or refused
 	conns   map[string]int       // introduced connections by ALPN
 	streams int                  // streams clients opened after their introduction
+	held    chan struct{}        // non-nil while Hold: introductions wait on it
+	refuse  uint64               // current refusal code (0: welcome)
+	reason  string
 }
 
 // StartGateway runs a stand-in gateway on loopback until the test ends.
@@ -80,7 +83,7 @@ func StartGateway(t testing.TB, o GatewayOptions) *Gateway {
 		cancel()
 		t.Fatalf("introtest: %v", err)
 	}
-	g := &Gateway{ep: ep, opts: o, key: key, conns: map[string]int{}}
+	g := &Gateway{ep: ep, opts: o, key: key, conns: map[string]int{}, refuse: o.RefuseCode, reason: o.RefuseReason}
 	handlers := map[string]iroh.ProtocolHandler{}
 	for _, alpn := range clientALPNs {
 		handlers[alpn] = iroh.ProtocolHandlerFunc(func(ctx context.Context, conn *iroh.Conn) error {
@@ -107,6 +110,36 @@ func (g *Gateway) ID() string { return g.ep.ID().String() }
 
 // Addr is the gateway's direct address (--addr).
 func (g *Gateway) Addr() string { return g.ep.LocalAddr().String() }
+
+// Hold makes the gateway answer no introduction until Release: a server
+// that is there and says nothing, which is how a client's bounded first
+// dial meets "no answer".
+func (g *Gateway) Hold() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held == nil {
+		g.held = make(chan struct{})
+	}
+}
+
+// Release ends a Hold: introductions are answered again (the ones that
+// waited too, if their connection is still there).
+func (g *Gateway) Release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.held != nil {
+		close(g.held)
+		g.held = nil
+	}
+}
+
+// Refuse makes the gateway refuse every introduction from now on with code
+// and reason; code 0 makes it welcome them again.
+func (g *Gateway) Refuse(code uint64, reason string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.refuse, g.reason = code, reason
+}
 
 // Clients returns the kept key of every introduction the gateway verified,
 // in the order they came (one for each connection, refused ones included).
@@ -140,7 +173,17 @@ func (g *Gateway) serve(ctx context.Context, conn *iroh.Conn, alpn string) {
 	g.clients = append(g.clients, in.Client)
 	g.conns[alpn]++
 	nth := len(g.clients)
+	held := g.held
 	g.mu.Unlock()
+	if held != nil {
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return
+		case <-conn.Context().Done():
+			return
+		}
+	}
 	if g.opts.SlowAfter > 0 && nth > g.opts.SlowAfter {
 		select {
 		case <-time.After(g.opts.SlowAnswer):
@@ -150,8 +193,11 @@ func (g *Gateway) serve(ctx context.Context, conn *iroh.Conn, alpn string) {
 			return
 		}
 	}
-	if g.opts.RefuseCode != 0 {
-		in.Refuse(g.opts.RefuseCode, g.opts.RefuseReason)
+	g.mu.Lock()
+	refuse, reason := g.refuse, g.reason
+	g.mu.Unlock()
+	if refuse != 0 {
+		in.Refuse(refuse, reason)
 		return
 	}
 	if err := in.Welcome(introduction.Gateway); err != nil {
