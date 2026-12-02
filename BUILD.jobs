@@ -11,7 +11,7 @@
 # from the four mains (plus go.mod/go.sum and embed targets: bootstrap/seed,
 # fetchers.toml) — edits to docs/, deploy/ or nix files don't re-key the build.
 #
-# Pins to bump together:
+# Pins to bump together (here and in TESTS.jobs):
 #   - GOPLUGIN url/sha256  → github.com/jobs-build/plugin-go (its artifact
 #     bundles the companion fetcher-gomod pin; this repo's fetchers/gomod is
 #     the synced copy of the same fetcher).
