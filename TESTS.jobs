@@ -1,0 +1,78 @@
+GOPLUGIN = fetcher(
+    name   = "goplugin",
+    url    = "https://github.com/jobs-build/plugin-go/archive/1c640d5dde0fd14b027f6c390f76072621c52b53.tar.gz",
+    sha256 = "54ada21665ee346d811c09288899df96e0957b69ce51e26e0d3a20aeba441f43",
+)
+
+GO_VERSION = "1.26.6"
+GO_SHA = {
+    "amd64": "708effb774be8237570d0add163225abbdfaf4fca28b2611df167beba4feef89",
+    "arm64": "d0507e9e9d7fe012aae570108cbd76c15de879e17130ab8cb90d4d7445cb1f2e",
+}
+
+def plugins():
+    return {"go": imp(fetcher = GOPLUGIN, params = {})}
+
+def test():
+    goarch = {"linux/amd64": "amd64", "linux/arm64": "arm64"}[platform]
+    toolchain = imp(fetcher = "tarball+https", params = {
+        "url": "https://go.dev/dl/go" + GO_VERSION + ".linux-" + goarch + ".tar.gz",
+        "sha256": GO_SHA[goarch],
+    })
+    inputs = {"toolchain": toolchain}
+    for m in plugins["go"](go_sum = source.read("go.sum")):
+        inputs["mod_" + m["path"] + "_" + m["version"]] = m["input"]
+
+    script = r"""
+set +x
+phase() { echo "PHASE $* $EPOCHREALTIME"; }
+phase stage
+deps="${JOBS_DEPS_FILE:-/build/.jobs-deps.json}"
+export GOROOT=/build/goroot GOMODCACHE=/build/gomodcache GOPATH=/build/gopath GOCACHE=/go-build-cache
+export GOPROXY=off GOSUMDB=off GOFLAGS="-mod=readonly -buildvcs=false" GOTOOLCHAIN=local CGO_ENABLED=0
+export TMPDIR=/build/tmp
+mkdir -p "$GOROOT" "$GOMODCACHE/cache/download" "$TMPDIR" /build/bin /bin /usr/bin
+cp -dr "$(jq -r .toolchain <"$deps")/go/." "$GOROOT/"
+for d in $(jq -r 'to_entries[] | select(.key | startswith("mod_")) | .value' <"$deps"); do
+  cp -dr "$d/." "$GOMODCACHE/"
+done
+chmod -R u+w "$GOROOT" "$GOMODCACHE"
+shell="$(dirname "$(type -p bash)")"
+for a in $(busybox --list); do [ -e "$shell/$a" ] || ln -s "$shell/busybox" "/build/bin/$a"; done
+export PATH="$GOROOT/bin:$PATH:/build/bin"
+[ -e /bin/sh ] || ln -s "$shell/sh" /bin/sh
+[ -e /usr/bin/env ] || ln -s "$shell/env" /usr/bin/env
+id; cat /proc/self/status | grep -i cap; cat /proc/self/mounts; ls -la /dev / /bin /usr/bin; nproc; cat /proc/meminfo | head -3
+ifconfig lo up; ifconfig -a
+mkdir -p /dev/pts; mount -t devpts -o newinstance,ptmxmode=0666,mode=620 devpts /dev/pts && ln -s pts/ptmx /dev/ptmx
+unshare -Urm true && echo NESTED-USERNS-OK
+unshare -Urmpf sh -c 'mount -t proc proc /proc && echo NESTED-PROC-OK'
+cat >/build/bin/nix <<EOF2
+#!$shell/bash
+echo "${shell%/bin}"
+EOF2
+cat >/build/bin/ldd <<EOF2
+#!$shell/bash
+echo "not a dynamic executable"
+EOF2
+chmod +x /build/bin/nix /build/bin/ldd
+cd "$SRC"
+rc=0
+phase gofmt
+bad="$(gofmt -l .)"; [ -z "$bad" ] || { echo "gofmt: $bad"; rc=1; }
+phase test
+go test -count=1 -timeout 25m ./... || rc=1
+phase vet-darwin
+GOOS=darwin GOARCH=arm64 go vet ./... || rc=1
+phase end
+exit $rc
+"""
+    return struct(
+        name = "jobs-iroh go suite",
+        inputs = inputs,
+        env = {},
+        script = script,
+        resources = struct(cpu = "4000m", memory = "8Gi"),
+        timeout = "40m",
+        caches = {"/go-build-cache": "jobs-iroh-go-test" + GO_VERSION},
+    )
