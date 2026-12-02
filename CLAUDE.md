@@ -44,8 +44,8 @@ nix develop -c go build ./...
 treat any output as a failure.
 
 **Cross-compile for macOS after touching any `_linux.go`/`_other.go` pair.**
-Build tags mean `go build` on Linux never type-checks the `!linux` twin, and
-there is no CI — a field added to one side and not the other compiles here
+Build tags mean `go build` on Linux never type-checks the `!linux` twin —
+a field added to one side and not the other compiles here
 and breaks every macOS developer (this is exactly how `SandboxedPluginCaller
 .Dir` shipped broken from v0.11.0 through v0.14.0):
 
@@ -56,12 +56,20 @@ nix develop -c env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
 `vet` rather than `build` — it type-checks `_test.go` files too. Windows is
 not a target (amber-store-core is unix-only).
 
+The repo-root `TESTS.jobs` runs the suite, `gofmt -l .` and that darwin vet
+hermetically: `jobs-client test` (Linux with user namespaces), or `mb test .`
+in a monoban session (`assimilate-tests.yaml` names the platforms for it).
+It covers the whole repository, leaves out only `fetchers/hostshell` (a real
+`nix build`), and FAILS without nested user namespaces, where a plain
+`go test` would skip the sandbox-driving tests. Run it before landing:
+GitHub's checks run no Go test.
+
 The repo-root `BUILD.jobs` is the JOBS self-build (all four binaries,
 offline `go build` via plugin-go + gomod imports). Verify it end-to-end with
 `nix develop -c go run ./cmd/jobs-client build`; a rerun must be `(cached)`.
 Its pins (plugin-go rev+sha256, Go toolchain version+sha256 — must satisfy
 go.mod's `go` directive, `GOTOOLCHAIN=local` never auto-downloads) are
-documented in the recipe header and bumped together.
+documented in the recipe header and bumped together, in `TESTS.jobs` too.
 
 ## Release process
 

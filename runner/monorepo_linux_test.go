@@ -62,8 +62,8 @@ func writeMonorepo(t *testing.T) string {
 	return root
 }
 
-// monoTouchAll bumps every mtime under root (bytes unchanged) so the ingested
-// tree — and with it F — re-keys without any content change.
+// monoTouchAll bumps every mtime under root (bytes unchanged) — churn that must
+// re-key nothing.
 func monoTouchAll(t *testing.T, root string) {
 	t.Helper()
 	future := time.Now().Add(2 * time.Hour)
@@ -132,12 +132,12 @@ func TestLocalBuild_MonorepoSiblingSources(t *testing.T) {
 		t.Errorf("$SRC_ROOT = %q, want /build/src", got)
 	}
 
-	// (b) mtime-only churn: F re-keys (amber hashes mtimes) but the covered
-	// tree normalizes, so the SAME KP memo-hits and buildrun is skipped.
+	// (b) mtime-only churn: a source tree is keyed by what it holds, not by
+	// its files' times, so F itself stays and the whole build is cached.
 	monoTouchAll(t, root)
 	f2, kp2, out2 := build()
-	if f2 == f1 {
-		t.Fatal("mtime touch did not re-key F — fixture broken (nothing was re-derived)")
+	if f2 != f1 {
+		t.Errorf("mtime-only touch re-keyed F: %s vs %s", f1, f2)
 	}
 	if kp2 != kp1 {
 		t.Errorf("mtime-only touch moved KP: %s vs %s", kp1, kp2)
@@ -146,11 +146,11 @@ func TestLocalBuild_MonorepoSiblingSources(t *testing.T) {
 		t.Errorf("mtime-only rebuild was not a cache hit:\n%s", out2)
 	}
 	if got := readOut(f2, "result"); got != "common-v1\n" {
-		t.Errorf("cached alias output = %q, want the original result", got)
+		t.Errorf("cached output = %q, want the original result", got)
 	}
 
-	// (c) An UNRELATED change (docs/) re-keys F again but stays outside the
-	// covered closure: still the same KP, still cached.
+	// (c) An UNRELATED change (docs/) re-keys F but stays outside the covered
+	// closure: still the same KP, still cached.
 	if err := os.WriteFile(filepath.Join(root, "docs", "x.txt"), []byte("docs-v2\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
