@@ -3,7 +3,7 @@
 # (.github/workflows/release-images.yml) does that for all three images at
 # release time; by hand:
 #
-#   CGO_ENABLED=0 GOOS=linux nix develop -c \
+#   CGO_ENABLED=0 GOOS=linux nix develop .#bare -c \
 #     go build -trimpath -o deploy/jobs-registry/jobs-registry-amd64 ./cmd/jobs-registry
 #   docker build --build-arg TARGETARCH=amd64 -t jobs-registry deploy/jobs-registry
 #

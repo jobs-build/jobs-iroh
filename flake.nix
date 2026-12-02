@@ -5,20 +5,67 @@
 
     systems.url = "github:nix-systems/default";
 
+    # Builds Go programs one package per derivation, with no vendorHash or
+    # lockfile to maintain. It runs a Nix-built tool during evaluation
+    # (builtins.exec), so evaluating the default devShell or `.#jobs-iroh`
+    # needs `--option allow-unsafe-native-code-during-evaluation true`
+    # (.envrc passes it for direnv).
+    gonixgo = {
+      url = "github:draganm/gonixgo/v0.5.0";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.systems.follows = "systems";
+    };
+
   };
 
-  outputs = { self, nixpkgs, systems, ... }@inputs:
+  outputs = { self, nixpkgs, systems, gonixgo, ... }@inputs:
     let
       eachSystem = f:
         nixpkgs.lib.genAttrs (import systems)
         (system: f system nixpkgs.legacyPackages.${system});
     in {
 
+      # The four commands. Under legacyPackages, not packages: `nix flake
+      # show` does not evaluate it, so it needs no evaluation option.
+      legacyPackages = eachSystem (system: pkgs: {
+        jobs-iroh = (gonixgo.lib.mkGoEnv { inherit pkgs; }).buildGoApplication {
+          pname = "jobs-iroh";
+          src = ./.;
+          subPackages = [
+            "cmd/jobs-server"
+            "cmd/jobs-runner"
+            "cmd/jobs-client"
+            "cmd/jobs-registry"
+          ];
+          # Pure Go, like the release images and BUILD.jobs.
+          CGO_ENABLED = 0;
+          # The suite binds iroh endpoints and drives nested sandboxes;
+          # TESTS.jobs runs it hermetically.
+          doCheck = false;
+          meta.license = pkgs.lib.licenses.agpl3Plus;
+        };
+      });
+
+      # The default shell carries the built commands, so entering it (or
+      # direnv reloading it after a source change, see .envrc) rebuilds them.
       devShells = eachSystem (system: pkgs: {
         default = pkgs.mkShell {
           shellHook = ''
             # Set here the env vars you want to be available in the shell
           '';
+          hardeningDisable = [ "all" ];
+
+          packages = with pkgs; [
+            go
+            gh
+            self.legacyPackages.${system}.jobs-iroh
+          ];
+        };
+
+        # The same tools without the built commands. The default shell cannot
+        # be entered while the code does not compile or the module does not
+        # resolve; this one can, and it needs no evaluation option.
+        bare = pkgs.mkShell {
           hardeningDisable = [ "all" ];
 
           packages = with pkgs; [ go gh ];

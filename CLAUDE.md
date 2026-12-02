@@ -31,16 +31,21 @@ server exclusively over iroh).
 
 ## Build & test
 
-Go toolchain comes from the Nix devShell:
+Go toolchain comes from the Nix devShell. The default shell also carries the
+four commands, built from the checkout by gonixgo: it needs `--option
+allow-unsafe-native-code-during-evaluation true` (`.envrc` passes it) and
+cannot be entered while the code does not compile. `.#bare` is the toolchain
+alone and has neither limit — use it for one-off commands. A new package
+directory goes into `.envrc`'s watch list; Nix sees only git-tracked files:
 
 ```sh
 direnv allow                       # or:
-nix develop -c go test ./...
-nix develop -c go build ./...
+nix develop .#bare -c go test ./...
+nix develop .#bare -c go build ./...
 ```
 
 `GOPRIVATE=github.com/jobs-build/*` is required for module fetches
-(set in `.envrc`). `nix develop -c gofmt -l .` must print nothing —
+(set in `.envrc`). `nix develop .#bare -c gofmt -l .` must print nothing —
 treat any output as a failure.
 
 **Cross-compile for macOS after touching any `_linux.go`/`_other.go` pair.**
@@ -50,7 +55,7 @@ and breaks every macOS developer (this is exactly how `SandboxedPluginCaller
 .Dir` shipped broken from v0.11.0 through v0.14.0):
 
 ```sh
-nix develop -c env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+nix develop .#bare -c env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
 ```
 
 `vet` rather than `build` — it type-checks `_test.go` files too. Windows is
@@ -66,7 +71,7 @@ GitHub's checks run no Go test.
 
 The repo-root `BUILD.jobs` is the JOBS self-build (all four binaries,
 offline `go build` via plugin-go + gomod imports). Verify it end-to-end with
-`nix develop -c go run ./cmd/jobs-client build`; a rerun must be `(cached)`.
+`nix develop .#bare -c go run ./cmd/jobs-client build`; a rerun must be `(cached)`.
 Its pins (plugin-go rev+sha256, Go toolchain version+sha256 — must satisfy
 go.mod's `go` directive, `GOTOOLCHAIN=local` never auto-downloads) are
 documented in the recipe header and bumped together, in `TESTS.jobs` too.
@@ -88,7 +93,7 @@ V=0.14.1                                    # version/version.go already bumped
 git add version/version.go CHANGELOG.md
 git commit -m "Release v$V: <headline>" && git tag "v$V"
 git push origin main && git push origin "v$V"
-nix develop -c gh release create "v$V" --verify-tag --repo jobs-build/jobs-iroh \
+nix develop .#bare -c gh release create "v$V" --verify-tag --repo jobs-build/jobs-iroh \
   --title "v$V — <headline>" --notes "…"
 
 # The tag push started the image workflow; wait for it.

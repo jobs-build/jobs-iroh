@@ -235,13 +235,22 @@ a release tag is pushed. Releases up to v0.35.0 are on Docker Hub as
 
 ## Dev setup
 
-Go toolchain comes from the Nix devShell:
+Go toolchain and the four commands, built from the checkout by
+[gonixgo](https://github.com/draganm/gonixgo), come from the Nix devShell:
 
 ```sh
 direnv allow          # sets up the flake shell + GOPRIVATE
 # or without direnv:
-nix develop -c go test ./...
+nix develop --option allow-unsafe-native-code-during-evaluation true
+# the commands alone:
+nix build .#jobs-iroh --option allow-unsafe-native-code-during-evaluation true
+# the toolchain alone, no option needed:
+nix develop .#bare -c go test ./...
 ```
+
+gonixgo runs a program while Nix evaluates, which Nix allows only with that
+option. Entering the default shell builds the commands, so it fails while
+the code does not compile; the `bare` shell does not depend on the code.
 
 `GOPRIVATE=github.com/jobs-build/*` is required for module fetches
 (exported by `.envrc`).
@@ -249,12 +258,12 @@ nix develop -c go test ./...
 ## Tests
 
 ```sh
-nix develop -c go build ./... && nix develop -c go vet ./...
-nix develop -c go test ./...
+nix develop .#bare -c go build ./... && nix develop .#bare -c go vet ./...
+nix develop .#bare -c go test ./...
 
 # macOS is a dev-fallback target (no hermetic sandbox); build tags mean a
 # Linux-only `go build` never type-checks the !linux files, so cross-check:
-nix develop -c env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
+nix develop .#bare -c env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
 ```
 
 ## License
