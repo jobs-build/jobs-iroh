@@ -45,6 +45,13 @@ type GatewayOptions struct {
 	// an answer (introduction.CodeNotRegistered and its neighbours).
 	RefuseCode   uint64
 	RefuseReason string
+	// SlowAfter, when not 0, makes the gateway slow from its SlowAfter+1st
+	// connection on: those introductions are answered only after
+	// SlowAnswer. With SlowAfter 1 the control connection of a transfer is
+	// taken at once and its extra connections are not — a shard whose
+	// introduction does not come back within the dial's budget.
+	SlowAfter  int
+	SlowAnswer time.Duration
 }
 
 // Gateway is a running stand-in gateway.
@@ -132,7 +139,17 @@ func (g *Gateway) serve(ctx context.Context, conn *iroh.Conn, alpn string) {
 	g.mu.Lock()
 	g.clients = append(g.clients, in.Client)
 	g.conns[alpn]++
+	nth := len(g.clients)
 	g.mu.Unlock()
+	if g.opts.SlowAfter > 0 && nth > g.opts.SlowAfter {
+		select {
+		case <-time.After(g.opts.SlowAnswer):
+		case <-ctx.Done():
+			return
+		case <-conn.Context().Done():
+			return
+		}
+	}
 	if g.opts.RefuseCode != 0 {
 		in.Refuse(g.opts.RefuseCode, g.opts.RefuseReason)
 		return

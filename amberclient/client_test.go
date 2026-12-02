@@ -34,6 +34,13 @@ func startServer(t *testing.T, ctx context.Context) *serve.Server {
 // sharded-transfer tests.
 func startServerData(t *testing.T, ctx context.Context, dataEndpoints int) *serve.Server {
 	t.Helper()
+	return startServerOpts(t, ctx, serve.Options{DataEndpoints: dataEndpoints})
+}
+
+// startServerOpts is startServer with the server's options given (DataDir,
+// BindAddr and Ready are filled in).
+func startServerOpts(t *testing.T, ctx context.Context, opts serve.Options) *serve.Server {
+	t.Helper()
 
 	ready := make(chan *serve.Server, 1)
 	done := make(chan error, 1)
@@ -49,14 +56,10 @@ func startServerData(t *testing.T, ctx context.Context, dataEndpoints int) *serv
 			t.Error("server did not shut down")
 		}
 	})
-	go func() {
-		done <- serve.Run(runCtx, serve.Options{
-			DataDir:       t.TempDir(),
-			BindAddr:      netip.AddrPortFrom(netip.IPv6Loopback(), 0),
-			DataEndpoints: dataEndpoints,
-			Ready:         func(s *serve.Server) { ready <- s },
-		})
-	}()
+	opts.DataDir = t.TempDir()
+	opts.BindAddr = netip.AddrPortFrom(netip.IPv6Loopback(), 0)
+	opts.Ready = func(s *serve.Server) { ready <- s }
+	go func() { done <- serve.Run(runCtx, opts) }()
 
 	select {
 	case srv := <-ready:
