@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.37.0 — 2026-12-03
 
 - **Not compatible with 0.36 in either direction.** The stores are on
   `amber-store/core` 0.12.0, whose keys and segment format differ: every
@@ -98,6 +98,11 @@
   re-activated their shared nodes counts as retried) and `jobs-client
   delete (--request-id … | --failed)` removes
   them. Design: `docs/design/2026-11-20-ref-lookup-paging.md`.
+- **Building from source.** `BUILD.jobs` builds again: its plugin-go pin
+  could not fetch transport-iroh 0.4.1. `nix build .#jobs-iroh` builds the
+  four commands, and the default dev shell carries them; both need `--option
+  allow-unsafe-native-code-during-evaluation true` (`.#bare` is the
+  toolchain alone, without it).
 
 ## v0.36.0 — 2026-11-07
 
